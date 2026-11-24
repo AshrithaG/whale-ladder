@@ -78,10 +78,17 @@ Move right only when the current layer passes; details and commands are in the t
 
 PRs 1–4 are merged into `main`. `run_cycles.sh` now invokes one
 `tools/cycle_controller.py` for every arm. The `h100` and `persistent-smoke`
-profiles retain search servers across cycles on **two H100s**. Fixed 4B/27B
-proposers stay frozen; the self proposer reloads with the solver; the API arm
-retains only two local solver servers; `rsft_only` starts no search servers.
-Set `LADDER_PERSISTENT_SEARCH=0` with `h100` to exercise restart mode through
+profiles use persistent search within each search phase on **two H100s**.
+At training boundaries, local 27B runs default to closing all search servers
+and starting new servers from the next trained checkpoint, because sleeping
+weights also occupy host RAM. Other persistent arms default to sleep across
+training. Fixed 4B/27B proposers stay frozen; the self proposer follows the
+solver; the API arm has only two local solver servers; `rsft_only` starts none.
+Export `LADDER_SEARCH_TRAIN_BOUNDARY=close` or `sleep` to choose explicitly.
+The resolved policy is recorded in `cycle-plan.json`; older plans and changed
+policies are rejected and require fresh outputs. Controller and process-cleanup
+tests cover this lifecycle; GPU validation remains specific to the tested runtime.
+Set `LADDER_PERSISTENT_SEARCH=0` with `h100` to exercise standalone restart mode through
 the same controller. Each arm still needs a short real-GPU validation before
 comparative research runs; simulated model RPCs cannot establish GPU memory
 fit, CUDA compatibility, or real-model checkpoint reload correctness.
@@ -117,15 +124,45 @@ separate `h100` profile selects the team's longer budget: four cycles of
 a successful smoke run would not validate the full research budget or make
 it a direct reproduction of the paper.
 
-Search processes start after cycle 1 training. Before cycle 2 training they
-drain and sleep; a fresh sleep receipt and GPU-memory check gate training.
-After training, both solver replicas reload the new checkpoint, clear prefix
-caches, and verify full parameter checksums agree and changed. Frozen
-proposers' checksums must stay fixed. The self proposer must reload and match
-the new solver checksum. The API arm has no local proposer to reload, and
-both solvers stay awake during search. A failed reload disables routing and
-fails the run; no service restart or candidate repair is attempted. Model
-and dataloader state carry between phases; Adam state resets as in PR4.
+Search processes start after cycle 1 training. With the `sleep` boundary
+policy they drain and sleep before the next training phase; a fresh sleep
+receipt and GPU-memory check gate training. After training, both solver
+replicas reload the new checkpoint and clear prefix caches. With `close`
+(the local 27B default), complete server shutdown must succeed before training
+starts, no sleep receipt is passed, and the next search starts new servers
+from the new checkpoint. Both policies verify that solver replicas agree,
+solver checksums changed, and frozen proposer checksums stayed fixed. The
+self proposer must match the new solver checksum. Receipts distinguish planned
+restarts, restarts after an interrupted invocation, and continuous refresh;
+a planned restart does not establish uninterrupted server persistence.
+A shutdown, startup, or weight verification failure stops the run; no automatic
+failure recovery or candidate repair is attempted. The API arm has no local
+proposer and both solvers stay awake during search. Model and dataloader state
+carry between phases; Adam state resets as in PR4.
+
+The pinned local 27B proposer keeps its default `xhigh` reasoning when
+`QWEN27B_REASONING_EFFORT` is unset. Set it to `medium` to send the matching
+chat-template setting through both named and wildcard proxy routes. Unsupported
+translated top-level reasoning labels are dropped without changing token or
+tool limits. Reasoning effort is part of the saved plan; changing it requires
+fresh outputs. `LADDER_MEDIUM_WRITE_GATE=1` also requires a successful live
+Write-tool check before harness search. Search executes every configured
+iteration even when an early candidate solves every scoring puzzle.
+
+Preflight allows 900 seconds for configuration composition, server startup
+allows 2700 seconds for cold compilation, and full weight checksums allow
+1200 seconds for the worker RPC and 1230 seconds for its HTTP request. These
+limits retain the functional and complete-weight checks and do not extend
+the scheduler allocation.
+
+Optional operations helpers can place checkpoints through
+`LADDER_CHECKPOINT_STORAGE_HELPER` and authenticate an opted-in SFT microbatch
+through `LADDER_SFT_SELECTION_HELPER`. The default microbatch remains 1;
+an explicit value must be 1 or 4 and requires the immutable selection helper
+at `/opt/whale-ops/microbatch.py` for actual training. The global SFT minibatch
+stays 64. Completed and dirty training attempts are checked before either
+helper runs. Site-specific helper implementations and run records are managed
+separately from this repository.
 
 The training launcher also performs a quick post-update evaluation on the
 first 16 test puzzles, with two attempts each. These samples do not enter

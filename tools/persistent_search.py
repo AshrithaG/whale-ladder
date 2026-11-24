@@ -109,7 +109,7 @@ class PersistentSearch(Experiment):
 
     def weight_digest(self, name):
         result = self.request(name, '/collective_rpc', json.dumps({
-            'method': 'compute_weight_checksums', 'timeout': 180}).encode(), timeout=200)
+            'method': 'compute_weight_checksums', 'timeout': 1200}).encode(), timeout=1230)
         values = result.get('results') if isinstance(result, dict) else None
         if not isinstance(values, list) or len(values) != 1 or not isinstance(values[0], dict) or not values[0]:
             raise RuntimeError('Expected full weight checksums from one TP=1 worker')

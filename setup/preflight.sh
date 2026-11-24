@@ -80,10 +80,10 @@ training_config() (
   log="$LADDER_ROOT/preflight/$RUN_NAME.log"
   mkdir -p "$(dirname "$log")"
   if [[ -n "${HYBRID_NUM_GPUS:-}" ]]; then
-    timeout 180 bash "$LADDER_HOME/ladder/hybrid_test.sh" "$LADDER_ROOT/preflight/$RUN_NAME" --dry-run > "$log" 2>&1
+    timeout 900 bash "$LADDER_HOME/ladder/hybrid_test.sh" "$LADDER_ROOT/preflight/$RUN_NAME" --dry-run > "$log" 2>&1
     status=$?
   else
-    timeout 180 bash "$TRAIN_SCRIPT" --cfg job > "$log" 2>&1
+    timeout 900 bash "$TRAIN_SCRIPT" --cfg job > "$log" 2>&1
     status=$?
   fi
   if (( status == 0 )); then

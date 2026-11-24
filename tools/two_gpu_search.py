@@ -28,6 +28,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 import ladder_prompt
+from qwen27b_reasoning import medium_write_gate
 from candidate_containment import (evidence_dir, quarantine, run_worker,
                                    timeout_setting, validate_candidate, resource_policy, read_json_bounded, ResourceExceeded)
 from switch_router import BackendPool, start_router
@@ -93,7 +94,7 @@ class Experiment:
             raw = response.read()
             return json.loads(raw) if raw else None
 
-    def wait_ready(self, name, timeout=900):
+    def wait_ready(self, name, timeout=2700):
         end = time.monotonic() + timeout
         while time.monotonic() < end:
             if self.processes[name].poll() is not None:
@@ -444,10 +445,12 @@ class Experiment:
                 if time.monotonic()>end or self.processes['proxy'].poll() is not None:
                     raise RuntimeError('Local proposer proxy did not start')
                 time.sleep(2)
+        medium_write_gate(self.out, proxy_config)
         run_name = os.environ.get('LADDER_CYCLE_SEARCH_NAME') or 'mh-switch-'+os.environ['SLURM_JOB_ID']+'-'+self.out.name
         sys.argv = [sys.argv[0], '--run-name',run_name,'--config',os.environ['SWITCH_CONFIG'],
             '--iterations',str(iterations),'--proposals-per-iter',str(self.proposals),'--proposer-model','ladder-proposer',
-            '--proposer-effort','','--propose-timeout',os.environ.get('PROPOSER_TIMEOUT','1200')]
+            '--proposer-effort','','--propose-timeout',os.environ.get('PROPOSER_TIMEOUT','1200'),
+            '--early-stop-success-rate','0']
         args = mh.parse_args()
         run_dir = mh.get_run_dir(run_name).resolve()
         (self.out/'harness-run-dir').write_text(str(run_dir)+'\n')

@@ -149,7 +149,7 @@ class CycleTests(unittest.TestCase):
                 engine.parked = False
                 engine.pids = [1, 2, 3]
                 engine.server_log_directory = str(engine.out)
-                engine.digest, engine.proposer_digest = 'updated', 'frozen'
+                engine.digest, engine.proposer_digest = os.environ['SWITCH_CHECKPOINT'], 'frozen'
 
             def initialize(engine): starts.append(True)
             def verify_pids(engine): pass
@@ -163,6 +163,7 @@ class CycleTests(unittest.TestCase):
             def refresh(engine, checkpoint):
                 refreshes.append(checkpoint)
                 engine.parked = False
+                engine.digest = str(checkpoint.parent)
 
             def search(engine, mh, iterations):
                 searches.append(iterations)

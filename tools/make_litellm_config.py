@@ -15,15 +15,26 @@ import json
 import os
 import sys
 
+from qwen27b_reasoning import reasoning_effort
+
 
 def backend_params() -> dict:
     backend = os.environ["PROPOSER_BACKEND"]
     if backend == "local":
-        return {
+        params = {
             "model": "hosted_vllm/proposer",
             "api_base": f"http://127.0.0.1:{os.environ['PROPOSER_PORT']}/v1",
             "api_key": "EMPTY",
         }
+        if os.environ.get("LADDER_RUNG") == "qwen27b":
+            # Claude's thinking budget becomes OpenAI reasoning_effort="high",
+            # which Qwen3.8 rejects. Omit that translated label so the pinned
+            # model retains its default xhigh; token/tool budgets stay intact.
+            params["additional_drop_params"] = ["reasoning_effort"]
+            effort = reasoning_effort()
+            if effort == "medium":
+                params["extra_body"] = {"chat_template_kwargs": {"reasoning_effort": effort}}
+        return params
     provider = os.environ.get("DEEPSEEK_PROVIDER", "fireworks")
     if provider == "fireworks":
         model_id = os.environ.get("FIREWORKS_DEEPSEEK_MODEL", "").strip()

@@ -12,12 +12,13 @@ import time
 from typing import Any
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / 'tests/fixtures'
 sys.path.insert(0, str(ROOT / 'tools'))
 from candidate_containment import CandidateRejected, WorkerSetupError
+from two_gpu_search import Experiment
 
 
 class PatchedLoopTests(unittest.TestCase):
@@ -81,6 +82,59 @@ class PatchedLoopTests(unittest.TestCase):
         rows = [json.loads(line) for line in (self.run / 'logs/evolution_summary.jsonl').read_text().splitlines()]
         comparison = json.loads((self.run / 'logs/iteration_001/comparison.json').read_text())
         return rows, comparison, frontier_calls
+
+    def test_adapter_completes_two_rounds_after_perfect_first_candidate(self):
+        namespace = self.ns
+        namespace.update(__name__='controlled_whale_fixture', PROPOSER_SYSTEM_PROMPT='fixture')
+        # Attribute updates made by the adapter must reach the actual compiled
+        # WHALE function globals, including its scorer and validation wrappers.
+        class ModuleProxy:
+            def __getattr__(self, name):
+                return namespace[name]
+            def __setattr__(self, name, value):
+                namespace[name] = value
+        mh = ModuleProxy()
+        rounds = []
+        def slots(run, count):
+            first = len(rounds) * count + 1
+            names = [f'h{i}' for i in range(first, first + count)]
+            rounds.append(names)
+            return names
+        def propose(**kwargs):
+            candidates = []
+            for name in kwargs['next_names']:
+                path = self.run / 'harnesses' / name / 'harness.py'
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text('fixture')
+                candidates.append(dict(name=name))
+            (self.run / 'pending_eval.json').write_text(json.dumps(dict(candidates=candidates)))
+            return SimpleNamespace(show=lambda: None)
+        def sweep(config, harnesses, logs, **kwargs):
+            for name, _ in harnesses:
+                self.val(name, 1.0 if name == 'h2' else .4)
+            return [dict(harness=name, status='evaluated') for name, _ in harnesses]
+        namespace.update(next_harness_names=slots, propose_claude_with_retries=propose, run_sweep=sweep,
+            load_config=lambda _: dict(models=[{}], meta=dict(early_stop_success_rate=1.0)),
+            print_frontier=lambda *a: dict(_best=dict(harness='h2'), _pareto=[]))
+        engine = object.__new__(Experiment)
+        engine.out = Path(self.temp.name) / 'adapter'
+        engine.out.mkdir()
+        engine.proposals, engine.processes = 3, {}
+        engine.status, engine.event, engine.validate_scores = Mock(), Mock(), Mock()
+        engine.score = lambda scorer, config, harnesses, logs, **kw: scorer(config, harnesses, logs)
+        env = dict(LADDER_HOME=str(ROOT), LITELLM_PORT='30003', SLURM_JOB_ID='12345', SWITCH_CONFIG='fixture')
+        with patch.dict(os.environ, env), patch('two_gpu_search.subprocess.check_output', return_value=b'{}'), \
+             patch('two_gpu_search.subprocess.Popen', return_value=SimpleNamespace(poll=lambda: None)), \
+             patch('two_gpu_search.urllib.request.urlopen'), patch('two_gpu_search.medium_write_gate'), \
+             patch('two_gpu_search.validate_candidate'):
+            outcome = engine.real_search(mh, iterations=2, baseline_two_gpu=True)
+        rows = [json.loads(line) for line in (self.run / 'logs/evolution_summary.jsonl').read_text().splitlines()]
+        self.assertEqual(len(rounds), 2)
+        self.assertEqual({row['iteration'] for row in rows}, {1, 2})
+        self.assertEqual(len(rows), 6)
+        self.assertEqual(outcome['candidates_evaluated'] + outcome['candidates_rejected'], 6)
+        self.assertTrue((self.run / 'logs/iteration_002/comparison.json').is_file())
+        self.assertEqual(json.loads((self.run / 'logs/iteration_001/comparison.json').read_text())['summary'][1]['avg_success_rate'], 1.0)
 
     def test_timeout_then_healthy_counts_slots_and_excludes_stale_early_stop(self):
         rows, comparison, calls = self.run_round([

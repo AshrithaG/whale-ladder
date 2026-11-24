@@ -2,7 +2,7 @@
 
 Server persistence is a lifecycle option, not a separate experiment loop.
 Finished phases require matching inputs; unfinished work is preserved and rerun.
-No candidate repairs, automatic service restarts, or Slurm job mutations.
+No candidate repairs, failure-triggered service restarts, or Slurm job mutations.
 """
 import argparse
 from contextlib import contextmanager
@@ -19,6 +19,7 @@ import uuid
 
 from persistent_search import PersistentSearch
 from candidate_containment import validate_candidate
+from qwen27b_reasoning import reasoning_effort
 
 
 def write(path, value):
@@ -115,13 +116,39 @@ def proposer_identity(arm):
                     model=os.environ['FIREWORKS_DEEPSEEK_MODEL'] if os.environ['DEEPSEEK_PROVIDER'] == 'fireworks'
                     else os.environ['DEEPSEEK_MODEL'])
     prefix = 'QWEN27B' if arm == 'whale_qwen27b' else 'WEAK_PROPOSER'
-    return dict(policy='frozen', model=os.environ[prefix + '_MODEL'],
-                revision=os.environ[prefix + '_REVISION'])
+    identity = dict(policy='frozen', model=os.environ[prefix + '_MODEL'],
+                    revision=os.environ[prefix + '_REVISION'])
+    if arm == 'whale_qwen27b':
+        identity['reasoning_effort'] = reasoning_effort()
+    return identity
 
 
 def verify_inputs(marker, expected):
     if not marker.is_file() or json.loads(marker.read_text()) != expected:
         raise ValueError('Completed phase has different or missing incoming state')
+
+
+def search_train_boundary(arm, persistent):
+    policy = os.environ.get('LADDER_SEARCH_TRAIN_BOUNDARY', '')
+    if policy and policy not in ('close', 'sleep'):
+        raise ValueError('LADDER_SEARCH_TRAIN_BOUNDARY must be close or sleep')
+    if not persistent:
+        if policy:
+            raise ValueError('Search/train boundary requires persistent search')
+        return 'none'
+    return policy or ('close' if arm == 'whale_qwen27b' else 'sleep')
+
+
+def verify_search_weights(previous, current, proposer_policy):
+    if not previous:
+        return
+    old, new = previous.get('solver_weight_digest'), current.get('solver_weight_digest')
+    if not old or not new or old == new:
+        raise RuntimeError('Search solver weights did not change with the trained checkpoint')
+    if proposer_policy == 'frozen':
+        before, after = previous.get('proposer_weight_digest'), current.get('proposer_weight_digest')
+        if not before or before != after:
+            raise RuntimeError('Frozen proposer weights changed across search phases')
 
 
 def run(arm, profile):
@@ -130,6 +157,12 @@ def run(arm, profile):
     persistent = os.environ.get('LADDER_PERSISTENT_SEARCH', '0') == '1' and arm != 'rsft_only'
     if persistent:
         validate_mode(arm)
+    boundary_policy = search_train_boundary(arm, persistent)
+    gate = os.environ.get('LADDER_MEDIUM_WRITE_GATE', '0')
+    if gate not in ('0', '1'):
+        raise ValueError('LADDER_MEDIUM_WRITE_GATE must be 0 or 1')
+    if gate == '1' and (not persistent or arm != 'whale_qwen27b' or reasoning_effort() != 'medium'):
+        raise ValueError('Medium Write gate requires persistent qwen27b medium reasoning')
     home = Path(os.environ['LADDER_HOME'])
     cycles = int(os.environ['CYCLES'])
     steps = int(os.environ['STEPS_PER_CYCLE'])
@@ -141,7 +174,8 @@ def run(arm, profile):
         raise ValueError('Invalid experiment name')
     state = Path(os.environ['OUT_ROOT']) / 'cycles' / name
     state.mkdir(parents=True, exist_ok=True)
-    plan = dict(controller_version=1, arm=arm, persistent_search=persistent, cycles=cycles, steps_per_cycle=steps,
+    plan = dict(controller_version=1, arm=arm, persistent_search=persistent,
+        search_train_boundary=boundary_policy, cycles=cycles, steps_per_cycle=steps,
         seed=int(os.environ['SEED']), data_fingerprint=os.environ.get('CHESS_DATA_FINGERPRINT'),
         search_iterations=iterations, train_batch=int(os.environ.get('HYBRID_TRAIN_BATCH', '256')),
         rollout_n=int(os.environ.get('HYBRID_ROLLOUT_N', '8')),
@@ -160,6 +194,8 @@ def run(arm, profile):
     write(plan_path, plan)
     (state / 'passed.json').unlink(missing_ok=True)
     invocation = uuid.uuid4().hex[:12]
+    if os.environ.get('LADDER_MEDIUM_WRITE_GATE', '0') == '1':
+        os.environ['LADDER_MEDIUM_WRITE_GATE_RECEIPT'] = str(state / f'medium-write-gate-{invocation}.json')
     os.environ['LADDER_PERSISTENT_RUN_ID'] = f'local{os.getpid()}'
     job_tag = os.environ.get('SLURM_JOB_ID', os.environ['LADDER_PERSISTENT_RUN_ID'])
     revision = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=home, text=True, capture_output=True)
@@ -175,6 +211,8 @@ def run(arm, profile):
     harness = Path(os.environ['BASE_HARNESS'])
     previous = None
     engine = None
+    previous_search = None
+    closed_boundary = None
     # WHALE's benchmark config contains paths relative to the chess domain,
     # just as in search_two_gpu.sh. Keep that contract for the in-process loop.
     os.chdir(os.environ['DOMAIN_DIR'])
@@ -227,6 +265,8 @@ def run(arm, profile):
             engine = PersistentSearch()
             with timed(state, f'c{cycle}-search-server-startup'):
                 engine.initialize()
+            lifecycle = ('initial' if previous_search is None else
+                         'restarted_after_training' if closed_boundary else 'restarted_on_resume')
         else:
             engine.out = search
             engine.config = json.loads(Path(os.environ['SWITCH_CONFIG']).read_text())
@@ -235,6 +275,9 @@ def run(arm, profile):
                     engine.park(state / f'c{cycle}-sleep.json')
             with timed(state, f'c{cycle}-refresh-search-checkpoint'):
                 engine.refresh(checkpoint / 'hf')
+            lifecycle = 'refreshed'
+        identity = dict(solver_weight_digest=engine.digest, proposer_weight_digest=engine.proposer_digest)
+        verify_search_weights(previous_search, identity, plan['proposer']['policy'])
         with timed(state, f'c{cycle}-search'):
             outcome = engine.search(mh, iterations)
         engine.verify_pids()
@@ -242,10 +285,17 @@ def run(arm, profile):
             candidates_requested=plan['proposals'] * iterations, puzzles_per_candidate=plan['scoring_puzzles'],
             server_pids=engine.pids, server_log_directory=engine.server_log_directory,
             solver_weight_digest=engine.digest, proposer_weight_digest=engine.proposer_digest,
-            proposer_policy=plan['proposer']['policy'], persistent_search=True, **outcome))
+            proposer_policy=plan['proposer']['policy'], persistent_search=True,
+            proposer_reasoning_effort=plan['proposer'].get('reasoning_effort'),
+            medium_write_gate_receipt=os.environ.get('LADDER_MEDIUM_WRITE_GATE_RECEIPT') if os.environ.get('LADDER_MEDIUM_WRITE_GATE') == '1' else None,
+            search_train_boundary=boundary_policy, search_server_lifecycle=lifecycle,
+            continuous_from_previous_search=(lifecycle == 'refreshed') if previous_search else None,
+            previous_server_pids=previous_search.get('server_pids') if previous_search else None,
+            closed_training_boundary=closed_boundary, **outcome))
 
     try:
         for cycle in range(1, cycles + 1):
+            closed_boundary = None
             train_dir = state / f'c{cycle}-train'
             used = state / f'c{cycle}-trained-with.py'
             inputs = dict(harness_sha256=sha(harness), resume_checkpoint=str(previous) if previous else None)
@@ -260,8 +310,24 @@ def run(arm, profile):
                 train_dir.mkdir(parents=True)
                 shutil.copyfile(harness, used)
                 write(input_marker, inputs)
-                receipt = state / f'c{cycle}-sleep.json' if engine else None
+                receipt = None
+                if engine and boundary_policy == 'close':
+                    boundary_path = state / f'c{cycle}-search-train-boundary.json'
+                    closed_boundary = dict(policy='close', state='closing', from_cycle=cycle - 1,
+                        to_cycle=cycle, server_pids=engine.pids, started_unix=time.time())
+                    write(boundary_path, closed_boundary)
+                    try:
+                        with timed(state, f'c{cycle}-close-search-before-training'):
+                            engine.close()
+                    except BaseException as exc:
+                        closed_boundary.update(state='failed', error=str(exc), ended_unix=time.time())
+                        write(boundary_path, closed_boundary)
+                        raise
+                    engine = None
+                    closed_boundary.update(state='closed', ended_unix=time.time())
+                    write(boundary_path, closed_boundary)
                 if engine:
+                    receipt = state / f'c{cycle}-sleep.json'
                     with timed(state, f'c{cycle}-park-search-servers'):
                         engine.park(receipt)
                 status(f'cycle {cycle}/{cycles}: training')
@@ -303,6 +369,12 @@ def run(arm, profile):
             validate_candidate(run_dir, accepted, module=mh.__name__, prompt_only=mh.PROMPT_ONLY)
             selected = state / f'c{cycle}-accepted.py'
             shutil.copyfile(run_dir / 'harnesses' / accepted / 'harness.py', selected)
+            if persistent:
+                current_search = json.loads((search / 'passed.json').read_text())
+                if current_search.get('search_train_boundary') != boundary_policy:
+                    raise ValueError('Completed search has a different boundary policy')
+                verify_search_weights(previous_search, current_search, plan['proposer']['policy'])
+                previous_search = current_search
             harness, previous = selected, checkpoint
             status(f'cycle {cycle}: completed; accepted {accepted}')
         # Evaluation uses the shared training launcher. Release resident search
