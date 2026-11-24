@@ -55,7 +55,8 @@ fi
 export CHESS_PUZZLE_ALGO=rsft ENABLE_ONLINE_RSFT=true
 # update_sft_policy receives a shard and interprets this field per worker.
 # Keep the global SFT minibatch at 64 across the data-parallel workers.
-export RSFT_SFT_EPOCHS=1 RSFT_SFT_MINI_BATCH_SIZE=$((64 / num_gpus)) RSFT_SFT_MICRO_PER_GPU=1
+export RSFT_SFT_EPOCHS=1 RSFT_SFT_MINI_BATCH_SIZE=$((64 / num_gpus)) RSFT_SFT_MICRO_PER_GPU="${LADDER_SFT_MICRO_PER_GPU-1}"
+case "$RSFT_SFT_MICRO_PER_GPU" in 1|4) ;; *) echo 'LADDER_SFT_MICRO_PER_GPU must be 1 or 4' >&2; exit 2 ;; esac
 export TRAINER_SAVE_FREQ=1 TRAINER_TEST_FREQ=1 TRAINER_TOTAL_EPOCHS=1 TRAINER_VAL_BEFORE_TRAIN=False
 export FSDP_STRATEGY=fsdp2 FSDP_NATIVE_CPU_OFFLOAD=True
 export FSDP_PARAM_OFFLOAD=False FSDP_OPTIM_OFFLOAD=False USE_KL_LOSS=False
@@ -70,6 +71,15 @@ fi
 if [[ -f "$VERL_FILE_LOGGER_PATH" && "$dry_run" != --dry-run ]]; then
   echo 'Use a fresh output directory for another hybrid attempt.' >&2
   exit 2
+fi
+# Configured adoption must authenticate selection before every actual training cycle.
+if [[ "$mode" == train && "$dry_run" != --dry-run && ( "${LADDER_SFT_MICRO_PER_GPU+x}" == x || -n "${LADDER_SFT_SELECTION_HELPER:-}" ) ]]; then
+  [[ "${LADDER_SFT_SELECTION_HELPER:-}" == /opt/whale-ops/microbatch.py ]] || { echo 'Immutable microbatch selection helper required' >&2; exit 2; }
+  python "$LADDER_SFT_SELECTION_HELPER" cycle "$test_dir" "$target_step"
+fi
+# Optional immutable operations helper; completed/dirty attempts were guarded above.
+if [[ "$mode" == train && "$dry_run" != --dry-run && -n "${LADDER_CHECKPOINT_STORAGE_HELPER:-}" ]]; then
+  python "$LADDER_CHECKPOINT_STORAGE_HELPER" "$test_dir" "$mode" "$target_step"
 fi
 if [[ "${LADDER_ROLLOUT_PROGRESS:-0}" == 1 ]]; then
   python "$LADDER_HOME/setup/install_rollout_progress.py" "$DOMAIN_DIR" "$test_dir/source-backups"

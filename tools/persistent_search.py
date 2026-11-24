@@ -109,7 +109,7 @@ class PersistentSearch(Experiment):
 
     def weight_digest(self, name):
         result = self.request(name, '/collective_rpc', json.dumps({
-            'method': 'compute_weight_checksums', 'timeout': 180}).encode(), timeout=200)
+            'method': 'compute_weight_checksums', 'timeout': 1200}).encode(), timeout=1230)
         values = result.get('results') if isinstance(result, dict) else None
         if not isinstance(values, list) or len(values) != 1 or not isinstance(values[0], dict) or not values[0]:
             raise RuntimeError('Expected full weight checksums from one TP=1 worker')
@@ -190,7 +190,7 @@ class PersistentSearch(Experiment):
         self.pool.enable([0] if self.local_proposer else [0, 1])
 
     def search(self, mh, iterations):
-        attrs = ('render_task_prompt', 'run_sweep', 'PROPOSER_SYSTEM_PROMPT', 'PROMPT_ONLY')
+        attrs = ('render_task_prompt', 'run_sweep', 'validate_candidate', 'PROPOSER_SYSTEM_PROMPT', 'PROMPT_ONLY')
         saved = {key: getattr(mh, key) for key in attrs}
         argv = sys.argv[:]
         try:

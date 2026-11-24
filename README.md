@@ -78,10 +78,17 @@ Move right only when the current layer passes; details and commands are in the t
 
 PRs 1–4 are merged into `main`. `run_cycles.sh` now invokes one
 `tools/cycle_controller.py` for every arm. The `h100` and `persistent-smoke`
-profiles retain search servers across cycles on **two H100s**. Fixed 4B/27B
-proposers stay frozen; the self proposer reloads with the solver; the API arm
-retains only two local solver servers; `rsft_only` starts no search servers.
-Set `LADDER_PERSISTENT_SEARCH=0` with `h100` to exercise restart mode through
+profiles use persistent search within each search phase on **two H100s**.
+At training boundaries, local 27B runs default to closing all search servers
+and starting new servers from the next trained checkpoint, because sleeping
+weights also occupy host RAM. Other persistent arms default to sleep across
+training. Fixed 4B/27B proposers stay frozen; the self proposer follows the
+solver; the API arm has only two local solver servers; `rsft_only` starts none.
+Export `LADDER_SEARCH_TRAIN_BOUNDARY=close` or `sleep` to choose explicitly.
+The resolved policy is recorded in `cycle-plan.json`; older plans and changed
+policies are rejected and require fresh outputs. Controller and process-cleanup
+tests cover this lifecycle; GPU validation remains specific to the tested runtime.
+Set `LADDER_PERSISTENT_SEARCH=0` with `h100` to exercise standalone restart mode through
 the same controller. Each arm still needs a short real-GPU validation before
 comparative research runs; simulated model RPCs cannot establish GPU memory
 fit, CUDA compatibility, or real-model checkpoint reload correctness.
@@ -117,15 +124,45 @@ separate `h100` profile selects the team's longer budget: four cycles of
 a successful smoke run would not validate the full research budget or make
 it a direct reproduction of the paper.
 
-Search processes start after cycle 1 training. Before cycle 2 training they
-drain and sleep; a fresh sleep receipt and GPU-memory check gate training.
-After training, both solver replicas reload the new checkpoint, clear prefix
-caches, and verify full parameter checksums agree and changed. Frozen
-proposers' checksums must stay fixed. The self proposer must reload and match
-the new solver checksum. The API arm has no local proposer to reload, and
-both solvers stay awake during search. A failed reload disables routing and
-fails the run; no service restart or candidate repair is attempted. Model
-and dataloader state carry between phases; Adam state resets as in PR4.
+Search processes start after cycle 1 training. With the `sleep` boundary
+policy they drain and sleep before the next training phase; a fresh sleep
+receipt and GPU-memory check gate training. After training, both solver
+replicas reload the new checkpoint and clear prefix caches. With `close`
+(the local 27B default), complete server shutdown must succeed before training
+starts, no sleep receipt is passed, and the next search starts new servers
+from the new checkpoint. Both policies verify that solver replicas agree,
+solver checksums changed, and frozen proposer checksums stayed fixed. The
+self proposer must match the new solver checksum. Receipts distinguish planned
+restarts, restarts after an interrupted invocation, and continuous refresh;
+a planned restart does not establish uninterrupted server persistence.
+A shutdown, startup, or weight verification failure stops the run; no automatic
+failure recovery or candidate repair is attempted. The API arm has no local
+proposer and both solvers stay awake during search. Model and dataloader state
+carry between phases; Adam state resets as in PR4.
+
+The pinned local 27B proposer keeps its default `xhigh` reasoning when
+`QWEN27B_REASONING_EFFORT` is unset. Set it to `medium` to send the matching
+chat-template setting through both named and wildcard proxy routes. Unsupported
+translated top-level reasoning labels are dropped without changing token or
+tool limits. Reasoning effort is part of the saved plan; changing it requires
+fresh outputs. `LADDER_MEDIUM_WRITE_GATE=1` also requires a successful live
+Write-tool check before harness search. Search executes every configured
+iteration even when an early candidate solves every scoring puzzle.
+
+Preflight allows 900 seconds for configuration composition, server startup
+allows 2700 seconds for cold compilation, and full weight checksums allow
+1200 seconds for the worker RPC and 1230 seconds for its HTTP request. These
+limits retain the functional and complete-weight checks and do not extend
+the scheduler allocation.
+
+Optional operations helpers can place checkpoints through
+`LADDER_CHECKPOINT_STORAGE_HELPER` and authenticate an opted-in SFT microbatch
+through `LADDER_SFT_SELECTION_HELPER`. The default microbatch remains 1;
+an explicit value must be 1 or 4 and requires the immutable selection helper
+at `/opt/whale-ops/microbatch.py` for actual training. The global SFT minibatch
+stays 64. Completed and dirty training attempts are checked before either
+helper runs. Site-specific helper implementations and run records are managed
+separately from this repository.
 
 The training launcher also performs a quick post-update evaluation on the
 first 16 test puzzles, with two attempts each. These samples do not enter
@@ -806,9 +843,76 @@ metrics, and `harness-run-dir`; `passed.json` requires every requested slot to
 be recorded as evaluated or rejected. Evaluated candidates must have 256-puzzle
 scores with the original 8,129-token assistant budget. Invalid or missing
 candidates consume their slots; an entirely invalid iteration retains the
-incumbent. Scoring or infrastructure failure stops the run and preserves the
-evidence. Cleanup signals only subprocess groups
+incumbent. Generated-module validation and candidate evaluation run in fresh
+Python interpreters with private process groups, while the router and vLLM
+servers remain owned by the parent. `LADDER_CANDIDATE_VALIDATION_TIMEOUT`
+defaults to 30 seconds and `LADDER_CANDIDATE_SCORE_TIMEOUT` to 600 seconds per
+candidate; both must be positive, finite numbers. A deadline produces
+`rejected_timeout`; worker crashes, malformed results, and incomplete scores
+produce `rejected_evaluation`. These candidates consume their requested slots
+and cannot enter the frontier, summary scores, or success-threshold selection.
+If all candidates fail, search retains the incumbent. Baseline h0 failure and
+genuine server/HTTP infrastructure failures still stop the phase clearly.
+
+Resource policy is applied separately to each fresh worker. Provisional defaults
+are shown below; native-image calibration on the complete healthy 256-puzzle
+workload is required before deployment, and the chosen values are recorded in
+receipts.
+
+| Setting | Default | Enforcement |
+|---|---:|---|
+| `LADDER_CANDIDATE_VALIDATION_CPU_SECONDS` | 10 | `RLIMIT_CPU` soft seconds; hard limit one second later |
+| `LADDER_CANDIDATE_SCORE_CPU_SECONDS` | 120 | Same, for scoring workers |
+| `LADDER_CANDIDATE_AS_BYTES` | 34359738368 (32 GiB) | Linux hard `RLIMIT_AS` virtual address-space ceiling |
+| `LADDER_CANDIDATE_RSS_BYTES` | 8589934592 (8 GiB) | Linux worker RSS sampled every 50 ms |
+| `LADDER_CANDIDATE_OUTPUT_BYTES` | 16777216 (16 MiB) | Parent bounds combined stdout/stderr capture |
+
+These settings require positive integers. Local CPU time includes worker imports,
+Python evaluation threads, parsing, and JSON work. Remote GPU inference and HTTP
+waiting do not consume this CPU budget; existing wall and inference deadlines
+still apply. CPU accounting covers the worker process, not a separate per-hook
+budget. BLAS, OpenMP, and NumExpr thread settings are set to one only in the
+worker; Python evaluation concurrency and shared-server settings are retained.
+
+Linux address-space limits bound allocations and mappings, rather than resident
+memory. The RSS watchdog samples the worker process and may observe an overshoot
+between samples. Descendants inherit per-process hard limits, and cleanup kills
+the complete owned group; neither CPU nor RSS is an aggregate process-tree
+budget. This containment is not a comprehensive security sandbox. On non-Linux
+hosts, address-space and RSS enforcement are recorded as unavailable; the
+Linux-only memory regressions must pass in the actual image before recovery.
+
+Confirmed CPU-limit termination (`SIGXCPU`), sampled RSS excess, `MemoryError`,
+output excess, and oversized JSON artifacts produce `rejected_resource_limit`
+with a measured trigger. An unexplained `SIGKILL` remains `rejected_evaluation`.
+The parent reads at most 1 MiB plus an oversize sentinel from any worker result,
+score, or applied-policy JSON artifact. Captured `worker.log` never grows beyond
+the output cap. Limit setup or watchdog setup failures stop the phase explicitly;
+they cannot silently consume all candidate slots.
+
+Each evidence directory contains the requested policy in `request.json`, an
+`applied-policy.json` receipt with actual kernel limits, and a structured outcome.
+Outcomes and rejection rows retain `resource_policy`, `applied_policy`, `resource`
+trigger details, and `usage`: local CPU seconds, latest/peak worker RSS, Linux
+VmPeak (`peak_virtual_bytes`), and observed/captured output bytes. Successful
+workers report usage too. On killed workers, Linux CPU/RSS/VmPeak observations
+are the latest parent samples. Earlier evidence and receipts remain intact.
+
+Scores are staged outside the scored log tree, checked for complete expected
+evaluations and finite metrics, then published as complete candidate folders.
+Worker logs, structured outcomes, and stale/partial rejected scores are retained
+in the adjacent `*-candidate-evidence/` tree; the patched WHALE loop also uses
+`rejected-score-evidence/` for legacy scoring failures. Candidate sources are
+preserved. Cleanup signals only subprocess groups
 started by this invocation; it does not submit or cancel an allocation.
+
+A resumed experiment preserves completed phase receipts and checkpoints, moves
+unfinished search evidence aside, and reruns that search with unchanged incoming
+paths. Each new controller invocation writes its own `provenance-*.json` with
+the current source hashes. Resumed results therefore carry repair provenance;
+old receipts continue to describe the code that originally produced them. The
+resource-policy recovery is explicitly annotated as resuming at cycle 4 harness
+search; it is not represented as an uninterrupted original-evaluator run.
 
 `benchmarks/two-gpu-search.json` records the historical comparison: the same
 three-candidate round, including switching, took 559.71 seconds with server
