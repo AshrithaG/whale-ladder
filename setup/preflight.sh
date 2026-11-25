@@ -102,10 +102,19 @@ if [[ "$ARM" == whale_deepseek ]]; then
     check "FIREWORKS_API_KEY set" test -n "${FIREWORKS_API_KEY:-}"
     check "FIREWORKS_DEEPSEEK_MODEL set" test -n "$FIREWORKS_DEEPSEEK_MODEL"
     check "outbound internet to Fireworks" curl -sS -o /dev/null -m 15 -w '%{http_code}' https://api.fireworks.ai/inference/v1/models
+  elif [[ "$DEEPSEEK_PROVIDER" == sail ]]; then
+    check "SAIL_API_KEY set" test -n "${SAIL_API_KEY:-}"
+    check "SAIL_DEEPSEEK_MODEL set" test -n "$SAIL_DEEPSEEK_MODEL"
+    check "SAIL_SERVICE_TIER is asap or balanced" bash -c "[[ '$SAIL_SERVICE_TIER' == asap || '$SAIL_SERVICE_TIER' == balanced ]] && echo '$SAIL_SERVICE_TIER'"
+    check "outbound internet to Sail" curl -sS -o /dev/null -m 15 -w '%{http_code}' "$SAIL_API_BASE"
   else
     check "DEEPSEEK_API_KEY set" test -n "${DEEPSEEK_API_KEY:-}"
     check "outbound internet to DeepSeek" curl -sS -o /dev/null -m 15 -w '%{http_code}' https://api.deepseek.com
   fi
+fi
+if [[ -n "${LADDER_SFT_SELECTION_HELPER:-}" ]]; then
+  # hybrid_test.sh refuses to train without it; fail here, before any GPU work.
+  check "SFT microbatch helper present" test -f /opt/whale-ops/microbatch.py
 fi
 check "free space under LADDER_ROOT >= 200 GB" bash -c "df -BG --output=avail '$LADDER_ROOT' | tail -1 | tr -dc 0-9 | { read g; [[ \$g -ge 200 ]] && echo \${g}G; }"
 

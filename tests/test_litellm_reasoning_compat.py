@@ -11,7 +11,7 @@ SCRIPT=Path(__file__).resolve().parents[1]/'tools/make_litellm_config.py'
 
 class ReasoningCompatibilityTests(unittest.TestCase):
     def config(self, rung, backend='local', **extra):
-        env={key:value for key,value in os.environ.items() if not key.startswith(('LADDER_', 'PROPOSER_', 'LITELLM_', 'DEEPSEEK_', 'FIREWORKS_', 'QWEN27B_'))}
+        env={key:value for key,value in os.environ.items() if not key.startswith(('LADDER_', 'PROPOSER_', 'LITELLM_', 'DEEPSEEK_', 'FIREWORKS_', 'QWEN27B_', 'SAIL_'))}
         env.update(LADDER_RUNG=rung,PROPOSER_BACKEND=backend,PROPOSER_PORT='30002',LITELLM_MASTER_KEY='fixture-key',**extra)
         return json.loads(subprocess.check_output([sys.executable,str(SCRIPT)],env=env,text=True))
 
@@ -48,6 +48,26 @@ class ReasoningCompatibilityTests(unittest.TestCase):
         config=self.config('qwen27b','api',DEEPSEEK_PROVIDER='deepseek',DEEPSEEK_MODEL='fixture-deepseek')
         for route in config['model_list']:
             self.assertEqual(route['litellm_params'],dict(model='deepseek/fixture-deepseek',api_key='os.environ/DEEPSEEK_API_KEY'))
+
+    def test_sail_routes_through_openai_provider_with_explicit_base(self):
+        config=self.config('deepseek','api',DEEPSEEK_PROVIDER='sail',
+            SAIL_DEEPSEEK_MODEL='deepseek-ai/DeepSeek-V4.1-Flash-1017',SAIL_API_BASE='https://api.sailresearch.com/v1')
+        self.assertEqual([row['model_name'] for row in config['model_list']],['ladder-proposer','*'])
+        for route in config['model_list']:
+            self.assertEqual(route['litellm_params'],dict(model='openai/deepseek-ai/DeepSeek-V4.1-Flash-1017',
+                api_base='https://api.sailresearch.com/v1',api_key='os.environ/SAIL_API_KEY',
+                additional_drop_params=['max_tokens'],extra_body={'service_tier':'asap'}))
+        self.assertEqual(config['litellm_settings'],dict(drop_params=True,num_retries=3,request_timeout=900))
+        self.assertNotIn('SAIL_API_KEY',json.dumps(config).replace('os.environ/SAIL_API_KEY',''))
+
+    def test_sail_tier_is_explicit_and_flex_is_refused(self):
+        env=dict(DEEPSEEK_PROVIDER='sail',SAIL_DEEPSEEK_MODEL='m',SAIL_API_BASE='https://example.invalid/v1')
+        for route in self.config('deepseek','api',SAIL_SERVICE_TIER='balanced',**env)['model_list']:
+            self.assertEqual(route['litellm_params']['extra_body'],{'service_tier':'balanced'})
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.config('deepseek','api',SAIL_SERVICE_TIER='flex',**env)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.config('deepseek','api',DEEPSEEK_PROVIDER='sail',SAIL_API_BASE='https://example.invalid/v1')
 
 
 if __name__=='__main__':

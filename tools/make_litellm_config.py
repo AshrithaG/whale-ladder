@@ -6,7 +6,8 @@ proposer model of this rung, so background calls (titles, summaries) cannot
 reach a different model than the one being tested.
 
 Reads: LADDER_RUNG, PROPOSER_BACKEND, PROPOSER_PORT, LITELLM_MASTER_KEY,
-DEEPSEEK_PROVIDER, FIREWORKS_DEEPSEEK_MODEL, DEEPSEEK_MODEL.
+DEEPSEEK_PROVIDER, FIREWORKS_DEEPSEEK_MODEL, DEEPSEEK_MODEL, SAIL_DEEPSEEK_MODEL,
+SAIL_API_BASE, SAIL_SERVICE_TIER.
 """
 
 from __future__ import annotations
@@ -45,6 +46,24 @@ def backend_params() -> dict:
         return {
             "model": f"deepseek/{os.environ.get('DEEPSEEK_MODEL', 'deepseek-flash')}",
             "api_key": "os.environ/DEEPSEEK_API_KEY",
+        }
+    if provider == "sail":
+        # Sail is OpenAI-compatible. Its chat endpoint rejects the deprecated
+        # max_tokens field, which LiteLLM forwards unchanged for openai/ models,
+        # and accepts only the asap and balanced service tiers (flex is 400).
+        model_id = os.environ.get("SAIL_DEEPSEEK_MODEL", "").strip()
+        api_base = os.environ.get("SAIL_API_BASE", "").strip()
+        tier = os.environ.get("SAIL_SERVICE_TIER", "asap").strip()
+        if not model_id or not api_base:
+            sys.exit("SAIL_DEEPSEEK_MODEL and SAIL_API_BASE must be set (docs.sailresearch.com/models)")
+        if tier not in ("asap", "balanced"):
+            sys.exit(f"SAIL_SERVICE_TIER={tier}: chat completions accept only asap or balanced")
+        return {
+            "model": f"openai/{model_id}",
+            "api_base": api_base,
+            "api_key": "os.environ/SAIL_API_KEY",
+            "additional_drop_params": ["max_tokens"],
+            "extra_body": {"service_tier": tier},
         }
     sys.exit(f"unknown DEEPSEEK_PROVIDER={provider}")
 

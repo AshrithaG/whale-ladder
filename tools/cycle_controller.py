@@ -112,8 +112,12 @@ def proposer_identity(arm):
         return dict(policy='follow_solver', model=os.environ['SOLVER_MODEL'],
                     revision=os.environ['SOLVER_MODEL_REVISION'])
     if arm == 'whale_deepseek':
-        return dict(policy='api', provider=os.environ['DEEPSEEK_PROVIDER'],
-                    model=os.environ['FIREWORKS_DEEPSEEK_MODEL'] if os.environ['DEEPSEEK_PROVIDER'] == 'fireworks'
+        provider = os.environ['DEEPSEEK_PROVIDER']
+        if provider == 'sail':
+            return dict(policy='api', provider=provider, model=os.environ['SAIL_DEEPSEEK_MODEL'],
+                        service_tier=os.environ.get('SAIL_SERVICE_TIER', 'asap'))
+        return dict(policy='api', provider=provider,
+                    model=os.environ['FIREWORKS_DEEPSEEK_MODEL'] if provider == 'fireworks'
                     else os.environ['DEEPSEEK_MODEL'])
     prefix = 'QWEN27B' if arm == 'whale_qwen27b' else 'WEAK_PROPOSER'
     identity = dict(policy='frozen', model=os.environ[prefix + '_MODEL'],
@@ -121,6 +125,33 @@ def proposer_identity(arm):
     if arm == 'whale_qwen27b':
         identity['reasoning_effort'] = reasoning_effort()
     return identity
+
+
+def proposer_spent(state, arm):
+    """USD recorded by every search of this run, set-aside attempts included."""
+    total = 0.0
+    for ledger in state.glob(f'{arm}-c*-search*/proposer_cost.jsonl'):
+        for line in ledger.read_text().splitlines():
+            try:
+                total += float(json.loads(line).get('cost_usd', 0.0))
+            except (ValueError, AttributeError):
+                continue
+    return total
+
+
+def grant_search_budget(state, arm, run_cap):
+    """Give the next search only what is left of the run-wide LADDER_MAX_USD.
+
+    Each search keeps its own ledger (per-cycle reporting); the WHALE patch
+    checks that ledger against LADDER_MAX_USD, so the cap passed down is the
+    remainder after all earlier searches, retries and resumes.
+    """
+    if not run_cap:
+        return
+    remaining = float(run_cap) - proposer_spent(state, arm)
+    if remaining <= 0:
+        raise RuntimeError(f'Proposer budget spent across this run: LADDER_MAX_USD={run_cap}')
+    os.environ['LADDER_MAX_USD'] = f'{remaining:.6f}'
 
 
 def verify_inputs(marker, expected):
@@ -164,6 +195,7 @@ def run(arm, profile):
     if gate == '1' and (not persistent or arm != 'whale_qwen27b' or reasoning_effort() != 'medium'):
         raise ValueError('Medium Write gate requires persistent qwen27b medium reasoning')
     home = Path(os.environ['LADDER_HOME'])
+    run_cap = os.environ.get('LADDER_MAX_USD', '').strip()  # before searches narrow it
     cycles = int(os.environ['CYCLES'])
     steps = int(os.environ['STEPS_PER_CYCLE'])
     iterations = int(os.environ['SEARCH_ITERS'])
@@ -352,6 +384,7 @@ def run(arm, profile):
                 status(f'cycle {cycle}: search already passed')
             else:
                 preserve_unfinished(search)
+                grant_search_budget(state, arm, run_cap)
                 write(search_marker, search_inputs)
                 if not persistent:
                     env = dict(os.environ, ARM=arm, BASELINE_HARNESS_OVERRIDE=str(harness))

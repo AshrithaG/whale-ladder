@@ -46,20 +46,26 @@ class MicrobatchHook(unittest.TestCase):
 
     def test_historical_default_and_global_minibatch(self):
         self.assertEqual(self.policy().stdout.strip(),'32|1')
+        self.assertEqual(self.policy('2').stdout.strip(),'32|2')
         self.assertEqual(self.policy('4').stdout.strip(),'32|4')
 
     def test_invalid_values_fail_closed(self):
-        for value in ('0','2','04','','-1','4; true'):
+        for value in ('0','3','8','02','04','','-1','4; true'):
             with self.subTest(value=value):self.assertEqual(self.policy(value).returncode,2)
 
-    def test_configured_real_training_requires_immutable_helper(self):
-        block=BLOCK.split('# Configured adoption',1)[1].split('# Optional immutable',1)[0]
-        env=dict(os.environ,mode='train',dry_run='',LADDER_SFT_MICRO_PER_GPU='4',test_dir='/tmp/unused',target_step='3')
+    def test_selection_helper_is_opt_in_and_must_be_immutable(self):
+        block=BLOCK.split('# An opted-in selection helper',1)[1].split('# Optional immutable',1)[0]
+        run=lambda env:subprocess.run(['bash','-c','set -euo pipefail\n'+block.split('\n',1)[1]],env=env,capture_output=True).returncode
+        env=dict(os.environ,mode='train',dry_run='',test_dir='/tmp/unused',target_step='3')
         env.pop('LADDER_SFT_SELECTION_HELPER',None)
-        self.assertEqual(subprocess.run(['bash','-c','set -euo pipefail\n# Configured adoption'+block],env=env,capture_output=True).returncode,2)
+        for value in ('2','4'):
+            env['LADDER_SFT_MICRO_PER_GPU']=value
+            self.assertEqual(run(env),0,'An explicit microbatch alone needs no helper')
+        env['LADDER_SFT_SELECTION_HELPER']='/tmp/other-helper.py'
+        self.assertEqual(run(env),2)
         for mode,dry in [('eval',''),('train','--dry-run')]:
             env.update(mode=mode,dry_run=dry)
-            self.assertEqual(subprocess.run(['bash','-c','set -euo pipefail\n# Configured adoption'+block],env=env,capture_output=True).returncode,0)
+            self.assertEqual(run(env),0)
 
 
 if __name__=='__main__':unittest.main()

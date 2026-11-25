@@ -91,6 +91,28 @@ class ModalWrapperTests(unittest.TestCase):
         self.assertEqual(failure['type'], 'TimeoutExpired')
         self.assertNotIn('preflight', f[4])
 
+    def test_api_arm_checks_proposer_from_the_container_before_cycles(self):
+        f = self.trial()
+        f[2].update(arm='whale_deepseek', profile='deepseek-smoke')
+        self.execute(f)
+        self.assertEqual(f[4][-3:], ['preflight', 'proposer-check', 'cycles'])
+        self.assertEqual(f[5][-1]['PROFILE'], 'deepseek-smoke')
+
+    def test_resume_is_a_numbered_attempt_that_keeps_earlier_records(self):
+        f = self.trial()
+        self.execute(f)
+        root, plan = f[0], f[2]
+        plan['attempt'] = 1
+        self.execute(f)
+        runs = root / 'runs'
+        self.assertTrue((runs / 'modal-control-attempt0/execution-completed.json').is_file())
+        self.assertEqual(json.loads((runs / 'modal-control/plan.json').read_text())['attempt'], 1)
+        self.assertTrue((root / 'WHALE/domains/chess_puzzles/meta_harness/runs').is_symlink())
+        phases = f[4][:]
+        with self.assertRaises(FileExistsError):
+            self.execute(f)
+        self.assertEqual(f[4], phases, 'A replayed attempt must not run any phase')
+
     def test_image_source_mismatch_stops_before_any_gpu_command(self):
         f = self.trial()
         (f[1] / 'changed.py').write_text('changed')

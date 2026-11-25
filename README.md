@@ -158,8 +158,9 @@ the scheduler allocation.
 Optional operations helpers can place checkpoints through
 `LADDER_CHECKPOINT_STORAGE_HELPER` and authenticate an opted-in SFT microbatch
 through `LADDER_SFT_SELECTION_HELPER`. The default microbatch remains 1;
-an explicit value must be 1 or 4 and requires the immutable selection helper
-at `/opt/whale-ops/microbatch.py` for actual training. The global SFT minibatch
+an explicit value must be 1, 2 or 4. The selection helper is opt-in: when
+`LADDER_SFT_SELECTION_HELPER` is set it must be the immutable
+`/opt/whale-ops/microbatch.py`, run before actual training. The global SFT minibatch
 stays 64. Completed and dirty training attempts are checked before either
 helper runs. Site-specific helper implementations and run records are managed
 separately from this repository.

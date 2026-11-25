@@ -18,12 +18,42 @@ RESOURCES = dict(gpu='H100!:2', cpu=(24, 24), memory=(262144, 262144),
                  ephemeral_disk=524288, timeout=13800, startup_timeout=600,
                  max_containers=1, min_containers=0, buffer_containers=0,
                  retries=0, single_use_containers=True)
+ARMS = ('whale_qwen4b', 'whale_qwen27b', 'whale_self', 'whale_deepseek', 'rsft_only')
+# Modal Secret holding SAIL_API_KEY (or the key of DEEPSEEK_PROVIDER) for the API arm.
+API_SECRET = 'whale-ladder-sail'
+HOURLY_ESTIMATE_USD = 11.075184
 
 
-def prepare_plan(trial, cpu_receipt=None):
+def profile_schedule(home, profile):
+    """The schedule the profile actually sets, read the way arm_env.sh sources it."""
+    out = subprocess.check_output(['bash', '-c', 'set -a; LADDER_HOME="$1"; source "$1/ladder/profiles/$2.env"; '
+        'for v in CYCLES STEPS_PER_CYCLE SEARCH_ITERS PROPOSALS_PER_ITER LADDER_MH_LIMIT HYBRID_TRAIN_BATCH '
+        'HYBRID_ROLLOUT_N HYBRID_EVAL_PUZZLES HYBRID_EVAL_ATTEMPTS; do echo "$v=${!v:-}"; done',
+        'schedule', str(home), profile], text=True)
+    v = dict(line.split('=', 1) for line in out.splitlines())
+    n = lambda key, default=None: int(v[key] or default)
+    return dict(cycles=n('CYCLES'), training_steps_per_cycle=n('STEPS_PER_CYCLE'),
+        training_puzzles_per_step=n('HYBRID_TRAIN_BATCH', 256), training_attempts=n('HYBRID_ROLLOUT_N', 8),
+        search_iterations_per_cycle=n('SEARCH_ITERS'), candidate_slots_per_iteration=n('PROPOSALS_PER_ITER'),
+        scoring_puzzles=n('LADDER_MH_LIMIT'), scoring_attempts=1,
+        final_test_puzzles=n('HYBRID_EVAL_PUZZLES', 256), final_test_attempts=n('HYBRID_EVAL_ATTEMPTS', 8))
+
+
+def prepare_plan(trial, cpu_receipt=None, arm='whale_qwen4b', profile='modal-smoke', hours=None, attempt=0):
     if not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,49}', trial):
         raise ValueError('Trial must be 1–50 lowercase letters, digits or hyphens')
+    if arm not in ARMS or not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,49}', profile):
+        raise ValueError('Unknown arm or invalid profile name')
+    if attempt < 0:
+        raise ValueError('Attempt must be 0 (fresh) or a positive resume number')
+    resources = dict(RESOURCES)
+    if hours is not None:
+        if not 1 <= hours <= 24:
+            raise ValueError('Hours must be within Modal\'s 1–24 hour function timeout')
+        resources['timeout'] = int(hours * 3600)
     home = Path(__file__).resolve().parents[1]
+    if not (home / 'ladder/profiles' / f'{profile}.env').is_file():
+        raise ValueError(f'No profile ladder/profiles/{profile}.env')
     image_id, runtime_revision = IMAGE_ID, RUNTIME_REVISION
     if cpu_receipt:
         prepared = json.loads(cpu_receipt.read_text())
@@ -52,17 +82,17 @@ def prepare_plan(trial, cpu_receipt=None):
         launcher_checkout_revision=git('rev-parse', 'HEAD').decode().strip(),
         launcher_checkout_status=git('status', '--porcelain').decode(),
         launcher_sha256={n: hashlib.sha256(s.encode()).hexdigest() for n, s in sources.items()},
-        runtime_source_sha256=hashes, resources=RESOURCES,
+        runtime_source_sha256=hashes, resources=resources,
         results_volume=f'whale-ladder-gpu-{trial}', models_volume='whale-ladder-candidate-models',
-        mount='/opt/whale-work/runs', arm='whale_qwen4b', profile='modal-smoke',
-        schedule=dict(cycles=2, training_puzzles_per_cycle=256, training_attempts=8,
-            search_iterations_per_cycle=1, candidate_slots_per_iteration=3,
-            scoring_puzzles=256, scoring_attempts=1, final_test_puzzles=256, final_test_attempts=8),
+        mount='/opt/whale-work/runs', arm=arm, profile=profile, attempt=attempt,
+        api_secret=API_SECRET if arm == 'whale_deepseek' else None,
+        schedule=profile_schedule(home, profile),
         logging=dict(heartbeat_seconds=10, rollout_completion_counters=True,
             resource_and_inference_metrics=True, full_parameter_checksums=True),
-        soft_deadline_seconds=13200, hourly_estimate_usd=11.075184,
-        four_hour_compute_estimate_usd=44.300736,
-        cost_note='Estimate, not a provider-enforced dollar cap; storage/egress are additional.'), sources
+        soft_deadline_seconds=resources['timeout'] - 600, hourly_estimate_usd=HOURLY_ESTIMATE_USD,
+        compute_estimate_usd=round(HOURLY_ESTIMATE_USD * resources['timeout'] / 3600, 2),
+        cost_note='GPU estimate at the full timeout, not a provider-enforced dollar cap; storage/egress '
+                  'are additional. Proposer API spend is capped separately by LADDER_MAX_USD.'), sources
 
 
 def run_gpu(plan, sources, results):
@@ -80,6 +110,14 @@ def run_gpu(plan, sources, results):
     root, code = Path(WORK_ROOT), Path(CODE_ROOT)
     out = root / 'runs'
     control = out / 'modal-control'
+    attempt = plan.get('attempt', 0)
+    if attempt:
+        # A resume is a new, numbered attempt; run_cycles.sh continues from the
+        # saved state. Earlier attempts' records are kept, renamed.
+        prior = json.loads((control / 'plan.json').read_text()).get('attempt', 0)
+        if prior >= attempt:
+            raise FileExistsError(f'Attempt {attempt} already started on this volume')
+        control.rename(out / f'modal-control-attempt{prior}')
     # A committed marker refuses duplicate invocation/preemption replay, rather
     # than silently adding training or proposal opportunities.
     control.mkdir(exist_ok=False)
@@ -98,7 +136,7 @@ def run_gpu(plan, sources, results):
     for key in ('PYTHONPATH', 'PYTHONHOME'):
         env.pop(key, None)
     env.update(LADDER_ROOT=str(root), LADDER_HOME=str(code), LADDER_MODEL_CACHE='/models/hf',
-        LADDER_GCC_MODULE='', LADDER_ALLOW_NO_SLURM='1', PROFILE='modal-smoke',
+        LADDER_GCC_MODULE='', LADDER_ALLOW_NO_SLURM='1', PROFILE=plan['profile'],
         CC='/usr/bin/gcc', CXX='/usr/bin/g++', CUDAHOSTCXX='/usr/bin/g++',
         PYTHONNOUSERSITE='1', PYTHONUNBUFFERED='1', OMP_NUM_THREADS='1',
         CHESS_DATA_FINGERPRINT='91c2fe70efad772c',
@@ -167,7 +205,12 @@ def run_gpu(plan, sources, results):
         for original, target in [
             (root / 'WHALE/domains/chess_puzzles/meta_harness/runs', out / 'harness-runs'),
             (root / 'preflight', out / 'preflight')]:
-            if original.exists():
+            if target.exists():
+                # Resume: the volume already holds earlier attempts' records, which
+                # saved paths reference. Keep the fresh image's copy beside them.
+                if original.exists():
+                    shutil.move(str(original), str(target / f'.image-attempt{attempt}'))
+            elif original.exists():
                 shutil.move(str(original), str(target))
             else:
                 target.mkdir()
@@ -186,6 +229,10 @@ def run_gpu(plan, sources, results):
         command('nccl', [python, '-m', 'torch.distributed.run', '--standalone', '--nproc_per_node=2', probe, '--nccl'])
         command('kernels', ['bash', str(code / 'setup/install_gpu_kernels.sh')])
         command('preflight', ['bash', str(code / 'setup/preflight.sh'), plan['arm'], plan['profile']])
+        if plan['arm'] == 'whale_deepseek':
+            # One real proposer session from this container: egress, key and
+            # tool calls through LiteLLM, before any training starts.
+            command('proposer-check', ['bash', str(code / 'ladder/proposer_check.sh'), plan['arm']])
         command('cycles', ['bash', str(code / 'ladder/run_cycles.sh'), plan['arm'], plan['profile']])
         write('execution-completed.json', dict(execution_completed=True, raw_audit_required=True,
                                              elapsed_seconds=time.monotonic() - began))
@@ -220,14 +267,20 @@ def launch(plan, sources, receipt):
     # failure must be investigated via the App, never blindly resubmitted.
     with receipt.open('x') as f:
         json.dump(dict(state='submission-prepared', plan=plan), f, indent=2)
-    results = modal.Volume.from_name(plan['results_volume'], create_if_missing=True, version=2)
-    if results.listdir('/'):
-        raise ValueError('Results Volume is not empty; inspect the previous invocation before any restart')
+    attempt = plan.get('attempt', 0)
+    results = modal.Volume.from_name(plan['results_volume'], create_if_missing=not attempt, version=2)
+    entries = {Path(e.path).name for e in results.listdir('/')}
+    if not attempt and entries:
+        raise ValueError('Results Volume is not empty; inspect the previous invocation, then resume '
+                         'with --attempt N or use a new --trial')
+    if attempt and 'modal-control' not in entries:
+        raise ValueError('Resume needs the earlier attempt\'s results Volume')
     models = modal.Volume.from_name(plan['models_volume'])
-    app = modal.App('whale-ladder-gpu-' + plan['trial'])
+    secrets = [modal.Secret.from_name(plan['api_secret'])] if plan.get('api_secret') else []
+    app = modal.App('whale-ladder-gpu-' + plan['trial'] + (f'-a{attempt}' if attempt else ''))
     function = app.function(image=modal.Image.from_id(plan['image_id']), serialized=True,
         include_source=False, volumes={plan['mount']: results, '/models': models},
-        **RESOURCES)(run_gpu)
+        secrets=secrets, **plan['resources'])(run_gpu)
     with modal.enable_output(), app.run(detach=True):
         call = function.spawn(plan, sources, results)
         record = dict(state='submitted', app_id=app.app_id, function_call_id=call.object_id, plan=plan)
@@ -241,8 +294,13 @@ if __name__ == '__main__':
     parser.add_argument('--launch', action='store_true', help='Spend credits on this single GPU invocation')
     parser.add_argument('--receipt', type=Path)
     parser.add_argument('--cpu-receipt', type=Path, help='Use your own successful Modal CPU preparation receipt')
+    parser.add_argument('--arm', default='whale_qwen4b', choices=ARMS)
+    parser.add_argument('--profile', default='modal-smoke', help='A ladder/profiles/<name>.env')
+    parser.add_argument('--hours', type=float, help='Function timeout in hours (default 3.83, max 24)')
+    parser.add_argument('--attempt', type=int, default=0,
+                        help='0 = fresh volume; N = resume attempt N on the same --trial volume')
     args = parser.parse_args()
-    plan, sources = prepare_plan(args.trial, args.cpu_receipt)
+    plan, sources = prepare_plan(args.trial, args.cpu_receipt, args.arm, args.profile, args.hours, args.attempt)
     if args.launch:
         if args.receipt is None:
             parser.error('--launch requires --receipt')
