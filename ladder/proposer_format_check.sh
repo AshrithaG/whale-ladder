@@ -20,6 +20,10 @@ sessions="${4:-3}"
 checkpoint_hf="${5:-}"
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/arm_env.sh"
 [[ -n "$PROPOSER_BACKEND" ]] || { ladder_log "ERROR: $ARM has no proposer"; exit 2; }
+if [[ -n "${LADDER_FORMAT_OUT:-}" ]]; then
+  export RUN_OUT="$LADDER_FORMAT_OUT" CLAUDE_CONFIG_DIR="$LADDER_FORMAT_OUT/state/claude-config"
+  mkdir -p "$RUN_OUT/logs" "$CLAUDE_CONFIG_DIR"
+fi
 trap 'stop_servers' EXIT
 out="$RUN_OUT/format_check"
 mkdir -p "$out"

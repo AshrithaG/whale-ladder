@@ -10,7 +10,6 @@ search's prompt, then applies the real search's validation rules
 chess domain directory with ladder/arm_env.sh loaded; ladder/
 proposer_format_check.sh does both and starts the proposer's servers.
 """
-import json
 import os
 import shutil
 import sys
@@ -20,9 +19,18 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ladder_prompt  # noqa: E402
 from meta_harness import meta_harness_chess_puzzle as mh  # noqa: E402
+from run_state import write_json  # noqa: E402
+
+
+def contained_validation(run_dir, name):
+    from candidate_containment import validate_candidate
+
+    return validate_candidate(run_dir, name, module=mh.__name__, prompt_only=mh.PROMPT_ONLY)
 
 saved, out, sessions = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(), int(sys.argv[3])
 assert (saved / "logs" / "accepted_harness.txt").exists(), f"not a WHALE search run directory: {saved}"
+if os.environ.get("LADDER_FORMAT_CONTAINMENT") == "1":
+    mh.validate_candidate = contained_validation
 proposals = int(os.environ.get("PROPOSALS_PER_ITER", "3"))
 rows = []
 # Each session wraps WHALE's prompt for its own copy of the run directory.
@@ -61,6 +69,6 @@ for n in range(1, sessions + 1):
 total_valid = sum(len(r["valid"]) for r in rows)
 summary = {"rung": os.environ.get("LADDER_RUNG"), "sessions": rows, "proposals_requested": proposals * sessions,
            "valid": total_valid, "valid_rate": round(total_valid / (proposals * sessions), 3)}
-(out / "format_check.json").write_text(json.dumps(summary, indent=2) + "\n")
+write_json(out / "format_check.json", summary)
 print(f"\n{summary['rung']}: {total_valid}/{proposals * sessions} candidates valid ({summary['valid_rate']:.0%}); "
       f"details in {out / 'format_check.json'}")

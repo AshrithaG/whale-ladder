@@ -15,16 +15,26 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+from run_state import write_json
 
 
 def sha(path: Path) -> str | None:
     return hashlib.sha256(path.read_bytes()).hexdigest()[:12] if path.exists() else None
 
 
-def jsonl(path: Path) -> list[dict]:
+def jsonl(path: Path, *, allow_interrupted_write=False) -> list[dict]:
     if not path.exists():
         return []
-    return [json.loads(x) for x in path.read_text().splitlines() if x.strip()]
+    rows = []
+    for line in path.read_text().splitlines():
+        if not line.strip():
+            continue
+        try:
+            rows.append(json.loads(line))
+        except json.JSONDecodeError:
+            if not allow_interrupted_write:
+                raise
+    return rows
 
 
 def score_of(val_dir: Path, harness: str) -> float | None:
@@ -39,7 +49,7 @@ def val_score(metrics: dict) -> dict[str, float]:
 
 
 def timing_report(state):
-    phases = jsonl(state / 'phase-timing.jsonl')
+    phases = jsonl(state / 'phase-timing.jsonl', allow_interrupted_write=True)
     details = {}
     for directory in sorted(state.glob('c*-train')) + [state / 'final-test']:
         steps = {}
@@ -128,10 +138,10 @@ def main() -> None:
             problems.append("final test used a different harness than the last cycle accepted")
 
     timings = timing_report(state)
-    (state / 'timing-report.json').write_text(json.dumps(timings, indent=2) + '\n')
+    write_json(state / 'timing-report.json', timings)
     result = {"arm": a.arm, "profile": a.profile, "cycles": cycles, "final_test": test, "problems": problems,
               'timings': timings}
-    (state / "results.json").write_text(json.dumps(result, indent=2) + "\n")
+    write_json(state / "results.json", result)
 
     print(f"\n{a.arm} / {a.profile}")
     for cy in cycles:

@@ -13,6 +13,11 @@ export ARM="${1:?usage: proposer_check.sh ARM}"
 export PROFILE=check
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/arm_env.sh"
 [[ -n "$PROPOSER_BACKEND" ]] || { ladder_log "ERROR: $ARM has no proposer"; exit 2; }
+if [[ -n "${LADDER_CHECK_OUT:-}" ]]; then
+  export RUN_OUT="$LADDER_CHECK_OUT" CLAUDE_CONFIG_DIR="$LADDER_CHECK_OUT/state/claude-config"
+  export LADDER_COST_LEDGER="$RUN_OUT/proposer_cost.jsonl"
+  mkdir -p "$RUN_OUT/logs" "$CLAUDE_CONFIG_DIR"
+fi
 trap 'stop_servers' EXIT
 
 if [[ "$PROPOSER_BACKEND" == local ]]; then

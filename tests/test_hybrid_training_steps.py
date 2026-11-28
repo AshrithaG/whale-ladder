@@ -19,7 +19,7 @@ class TrainingSteps(unittest.TestCase):
             (p/'metrics.jsonl').write_text(json.dumps({'step':7,'data':{'val-core/acc':0.1}})+'\n')
             (p/'val_rollouts/7.jsonl').write_text('{}\n'*2048)
             command=[sys.executable,'-c',validator,str(p/'metrics.jsonl'),str(p),str(p/'passed.json'),'eval','1']
-            env=dict(os.environ,HYBRID_EVAL_STEP='7')
+            env=dict(os.environ,HYBRID_EVAL_STEP='7',PYTHONPATH=str(ROOT/'tools'))
             subprocess.run(command,env=env,check=True,capture_output=True)
             self.assertEqual(json.loads((p/'passed.json').read_text())['validation_rollouts'],2048)
             (p/'val_rollouts/7.jsonl').write_text('{}\n'*2047)
@@ -36,7 +36,7 @@ class TrainingSteps(unittest.TestCase):
                 (p/'rollouts'/f'{target}.jsonl').write_text('{}\n'*2048)
                 (p/'val_rollouts'/f'{target}.jsonl').write_text('{}\n'*32)
                 command=[sys.executable,'-c',validator,str(p/'metrics.jsonl'),str(p),str(p/'passed.json'),'train','1']
-                env=dict(os.environ,HYBRID_VALIDATION_START_STEP=str(start))
+                env=dict(os.environ,HYBRID_VALIDATION_START_STEP=str(start),PYTHONPATH=str(ROOT/'tools'))
                 subprocess.run(command,env=env,check=True,capture_output=True)
                 self.assertEqual(json.loads((p/'passed.json').read_text())['target_step'],target)
                 (p/'rollouts'/f'{target}.jsonl').unlink()
@@ -52,12 +52,13 @@ class TrainingSteps(unittest.TestCase):
                 for step in range(1,steps+1):(p/'rollouts'/f'{step}.jsonl').write_text('{}\n'*2048)
                 (p/'val_rollouts'/f'{steps}.jsonl').write_text('{}\n'*32)
                 command=[sys.executable,'-c',validator,str(metrics),str(p),str(passed),'train',str(steps)]
-                subprocess.run(command,check=True,capture_output=True)
+                env=dict(os.environ,PYTHONPATH=str(ROOT/'tools'))
+                subprocess.run(command,env=env,check=True,capture_output=True)
                 self.assertEqual(json.loads(passed.read_text())['steps'],steps)
                 rows=[json.loads(x) for x in metrics.read_text().splitlines()]
                 rows[-1]['data']['actor/sft_updates']=0
                 metrics.write_text(''.join(json.dumps(x)+'\n' for x in rows))
-                self.assertNotEqual(subprocess.run(command,capture_output=True).returncode,0)
+                self.assertNotEqual(subprocess.run(command,env=env,capture_output=True).returncode,0)
 
 
 if __name__=='__main__':unittest.main()

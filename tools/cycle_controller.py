@@ -20,10 +20,7 @@ import uuid
 from persistent_search import PersistentSearch
 from candidate_containment import validate_candidate
 from qwen27b_reasoning import reasoning_effort
-
-
-def write(path, value):
-    path.write_text(json.dumps(value, indent=2) + '\n')
+from run_state import phase_passed as phase_ok, write_json as write
 
 
 def sha(path):
@@ -35,9 +32,7 @@ def timed(state, phase):
     """Sequential controller boundaries; inner trainer/search timers can overlap."""
     started, clock = time.time(), time.monotonic()
     record = dict(phase=phase, started_unix=started, status='running')
-    temporary = state / 'current-phase.tmp'
-    write(temporary, record)
-    temporary.replace(state / 'current-phase.json')
+    write(state / 'current-phase.json', record)
     try:
         yield
     except BaseException as exc:
@@ -49,13 +44,7 @@ def timed(state, phase):
         record.update(ended_unix=time.time(), elapsed_seconds=time.monotonic() - clock)
         with (state / 'phase-timing.jsonl').open('a') as log:
             log.write(json.dumps(record) + '\n')
-        write(temporary, record)
-        temporary.replace(state / 'current-phase.json')
-
-
-def phase_ok(path):
-    receipt = path / 'passed.json'
-    return receipt.is_file() and json.loads(receipt.read_text()).get('passed') is True
+        write(state / 'current-phase.json', record)
 
 
 def set_aside(path):
@@ -223,7 +212,8 @@ def run(arm, profile):
         raise ValueError('Saved cycle plan differs; use a new output root for a changed experiment')
     if not plan_path.exists() and any(state.glob('c*-train')):
         raise ValueError('Existing outputs were produced by another runner; use a new output root')
-    write(plan_path, plan)
+    if not plan_path.exists():
+        write(plan_path, plan)
     (state / 'passed.json').unlink(missing_ok=True)
     invocation = uuid.uuid4().hex[:12]
     if os.environ.get('LADDER_MEDIUM_WRITE_GATE', '0') == '1':
@@ -257,6 +247,11 @@ def run(arm, profile):
         with (state / 'cycles.log').open('a') as log:
             log.write(f"[cycles {time.strftime('%FT%TZ', time.gmtime())}] {text}\n")
         print(text, flush=True)
+
+    def require_time(phase):
+        deadline = os.environ.get('LADDER_PHASE_DEADLINE_UNIX')
+        if deadline and time.time() >= int(deadline):
+            raise RuntimeError(f'Walltime reserve reached before {phase}; resume with the same plan and output directory')
 
     def train(directory, mode, checkpoint=None, receipt=None):
         env = dict(os.environ, HYBRID_RUN_NAME=name if mode == 'train' else name + '-test',
@@ -338,6 +333,7 @@ def run(arm, profile):
                     raise ValueError('Completed training phase has different incoming harness')
                 status(f'cycle {cycle}: training already passed')
             else:
+                require_time(f'cycle {cycle} training')
                 preserve_unfinished(train_dir)
                 train_dir.mkdir(parents=True)
                 shutil.copyfile(harness, used)
@@ -383,6 +379,7 @@ def run(arm, profile):
                 verify_inputs(search_marker, search_inputs)
                 status(f'cycle {cycle}: search already passed')
             else:
+                require_time(f'cycle {cycle} search')
                 preserve_unfinished(search)
                 grant_search_budget(state, arm, run_cap)
                 write(search_marker, search_inputs)
@@ -423,6 +420,7 @@ def run(arm, profile):
         if phase_ok(final):
             verify_inputs(final_marker, final_inputs)
         else:
+            require_time('final evaluation')
             preserve_unfinished(final)
             write(final_marker, final_inputs)
             status('final held-out test')

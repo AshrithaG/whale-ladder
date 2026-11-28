@@ -8,18 +8,18 @@ import unittest
 
 ROOT=Path(__file__).resolve().parents[1]
 SOURCE=(ROOT/'ladder/hybrid_test.sh').read_text()
-BLOCK='mkdir -p "$test_dir"\nif [[ -f'+SOURCE.split('mkdir -p "$test_dir"\nif [[ -f',1)[1].split('if [[ "${LADDER_ROLLOUT_PROGRESS:-0}" == 1 ]]; then',1)[0]
+BLOCK='mkdir -p "$test_dir"\n'+SOURCE.split('if [[ "${LADDER_ROLLOUT_PROGRESS:-0}" == 1 ]]; then',1)[0].rsplit('mkdir -p "$test_dir"\n',1)[1]
 
 
 class CheckpointHook(unittest.TestCase):
     def run_hook(self,helper=True,mode='train',dry='',existing=None,fail=False):
         with tempfile.TemporaryDirectory() as temporary:
             root=Path(temporary);directory=root/'train';directory.mkdir()
-            if existing:(directory/existing).write_text('{}')
+            if existing:(directory/existing).write_text('{"passed":true}' if existing=='passed.json' else '{}')
             marker=root/'called';script=root/'helper.py'
             script.write_text('import sys\nfrom pathlib import Path\nPath('+repr(str(marker))+').write_text("|".join(sys.argv[1:]))\nsys.exit('+str(7 if fail else 0)+')\n')
             env=dict(os.environ,PATH=str(Path(sys.executable).parent)+os.pathsep+os.environ['PATH'],test_dir=str(directory),
-                VERL_FILE_LOGGER_PATH=str(directory/'training-metrics.jsonl'),mode=mode,dry_run=dry,target_step='8')
+                VERL_FILE_LOGGER_PATH=str(directory/'training-metrics.jsonl'),mode=mode,dry_run=dry,target_step='8',LADDER_HOME=str(ROOT))
             env.pop('LADDER_CHECKPOINT_STORAGE_HELPER',None)
             env.pop('LADDER_SFT_MICRO_PER_GPU',None)
             if helper:env['LADDER_CHECKPOINT_STORAGE_HELPER']=str(script)
