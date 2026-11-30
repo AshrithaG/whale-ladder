@@ -136,6 +136,39 @@ class CycleTests(unittest.TestCase):
         self.assertFalse((self.state / 'final-harness.py').exists())
         self.assertFalse((self.state / 'passed.json').exists())
 
+    def test_pause_after_first_self_cycle_preserves_original_schedule_on_resume(self):
+        self.env.update(PROPOSER_BACKEND='local', LADDER_PAUSE_AFTER_CYCLE='1')
+        self.state = self.root / 'out/cycles/whale_self-unit-s7'
+        searches = []
+        def command(argv, env=None):
+            if argv[:2] != ['bash', str(ROOT / 'ladder/search_two_gpu.sh')]:
+                return self.fake_command(argv, env)
+            search = Path(argv[2])
+            searches.append(search.name)
+            harness = search / 'harnesses/h0/harness.py'
+            harness.parent.mkdir(parents=True)
+            harness.write_text('base harness')
+            (search / 'logs').mkdir()
+            (search / 'logs/accepted_harness.txt').write_text('h0')
+            (search / 'harness-run-dir').write_text(str(search))
+            (search / 'passed.json').write_text('{"passed":true}')
+        mh = SimpleNamespace(__name__='fixture', PROMPT_ONLY=False)
+        with patch.dict(os.environ, self.env, clear=True), \
+             patch.dict(sys.modules, {'meta_harness': SimpleNamespace(meta_harness_chess_puzzle=mh)}), \
+             patch.object(controller, 'command', side_effect=command), patch.object(controller, 'validate_candidate'), \
+             patch.object(controller, 'persist_phase') as publish:
+            controller.run('whale_self', 'unit')
+            self.assertEqual(publish.call_count, 2)
+            plan = (self.state / 'cycle-plan.json').read_bytes()
+            self.assertFalse((self.state / 'final-test').exists())
+            self.assertFalse((self.state / 'c2-train').exists())
+            del os.environ['LADDER_PAUSE_AFTER_CYCLE']
+            controller.run('whale_self', 'unit')
+            self.assertEqual(publish.call_count, 4)
+            self.assertEqual((self.state / 'cycle-plan.json').read_bytes(), plan)
+        self.assertEqual(searches, ['whale_self-c1-search', 'whale_self-c2-search'])
+        self.assertTrue((self.state / 'passed.json').is_file())
+
     def test_ten_cycles_resume_reuses_c4_training_and_reruns_unfinished_search(self):
         self.env.update(CYCLES='10', LADDER_PERSISTENT_SEARCH='1',
                         PROPOSER_BACKEND='local', WEAK_PROPOSER_MODEL='proposer',

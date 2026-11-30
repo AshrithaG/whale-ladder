@@ -122,14 +122,21 @@ def plot(destination, rows, mean, best):
     cycles = [row[0] for row in rows]
     axis.plot(cycles, [row[3] for row in rows], "o-", color="#2166ac", label="Training attempts solved")
     final_x = cycles[-1] + 1
-    axis.scatter([final_x], [mean], color="#008053", marker="*", s=180, label=f"Final mean@8 · {mean:.1%}")
-    axis.scatter([final_x], [best], color="#ba5e10", marker="D", s=65, label=f"Final best@8 · {best:.1%}")
-    axis.set_xticks([*cycles, final_x], [str(cycle) for cycle in cycles] + ["Final test"])
-    axis.set(xlabel="Cycle", ylabel="Solve rate", ylim=(0, max(0.1, max(best, mean, *(r[3] for r in rows)) * 1.19)))
+    ticks, labels = cycles.copy(), [str(cycle) for cycle in cycles]
+    heights = [r[3] for r in rows]
+    if mean is not None and best is not None:
+        axis.scatter([final_x], [mean], color="#008053", marker="*", s=180, label=f"Final mean@8 · {mean:.1%}")
+        axis.scatter([final_x], [best], color="#ba5e10", marker="D", s=65, label=f"Final best@8 · {best:.1%}")
+        ticks.append(final_x)
+        labels.append("Final test")
+        heights.extend([mean, best])
+    axis.set_xticks(ticks, labels)
+    axis.set(xlabel="Cycle", ylabel="Solve rate", ylim=(0, max(0.1, max(heights) * 1.19)))
     axis.yaxis.set_major_formatter(PercentFormatter(1))
     axis.grid(axis="y", alpha=0.3)
     axis.legend(loc="upper left")
-    axis.set_title("Krill — WHALE self proposer", loc="left", fontweight="bold")
+    title = "Krill — WHALE self proposer"
+    axis.set_title(title if mean is not None else title + " (partial training results)", loc="left", fontweight="bold")
     for extension in ("png", "pdf"):
         fig.savefig(destination / f"whale-self.{extension}", dpi=220)
     plt.close(fig)

@@ -113,6 +113,41 @@ class ModalWrapperTests(unittest.TestCase):
             self.execute(f)
         self.assertEqual(f[4], phases, 'A replayed attempt must not run any phase')
 
+    def test_managed_pilot_commits_then_pauses_with_verified_self_weights(self):
+        f = list(self.trial())
+        root, plan, start = f[0], f[2], f[6]
+        plan.update(arm='whale_self', profile='stampede3-self-matched', self_mode='pilot')
+        def simulate(argv, **kwargs):
+            proc = start(argv, **kwargs)
+            phase = Path(kwargs['stdout'].name).stem
+            if phase == 'proposer-check':
+                path = Path(kwargs['env']['LADDER_CHECK_OUT']) / 'check_workdir'
+                path.mkdir(parents=True)
+                (path / 'check_result.json').write_text('{"wrote_file_correctly":true}')
+            if phase == 'cycles':
+                self.assertEqual(kwargs['env']['LADDER_PAUSE_AFTER_CYCLE'], '1')
+                signal = Path(kwargs['env']['LADDER_COMMIT_REQUEST'])
+                signal.touch()
+                proc.poll.side_effect = [None, 0]
+                proc.returncode = 0
+                proc.wait.side_effect = lambda **_: self.assertFalse(signal.exists())
+                state = root / 'runs/cycles/whale_self-stampede3-self-matched-s42'
+                for folder, data in [
+                    ('c1-train', {'metrics': {'1': {'online_rsft/total': 2048, 'online_rsft/accepted': 3,
+                                                  'actor/sft_updates': 1}}}),
+                    ('whale_self-c1-search', {'solver_weight_digest': 'abc', 'proposer_weight_digest': 'abc',
+                        'candidates_requested': 6, 'candidates_evaluated': 4, 'candidates_rejected': 2})]:
+                    (state / folder).mkdir(parents=True)
+                    (state / folder / 'passed.json').write_text(json.dumps(dict(passed=True, **data)))
+                (state / 'c1-accepted.py').touch()
+            return proc
+        f[6] = simulate
+        self.assertFalse(self.execute(f)['execution_completed'])
+        out = root / 'runs'
+        self.assertTrue((out / 'self-pilot-passed.json').is_file())
+        self.assertEqual(json.loads((out / 'modal-control/status.json').read_text())['state'], 'paused')
+        self.assertFalse((out / 'modal-control/execution-completed.json').exists())
+
     def test_image_source_mismatch_stops_before_any_gpu_command(self):
         f = self.trial()
         (f[1] / 'changed.py').write_text('changed')

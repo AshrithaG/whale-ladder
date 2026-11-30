@@ -457,6 +457,8 @@ Volume and local raw evidence remain preserved.
 
 For the matched WHALE self run and its checkpoint comparison on ACCESS
 Stampede3, see the [Stampede3 runbook](docs/stampede3.md).
+For the same experiment in your own Modal workspace, including a bounded
+first cycle, resume and result downloads, see the [Modal self runbook](docs/modal-self.md).
 
 `ladder/run_cycles.sh ARM PROFILE` runs one arm end to end on the two-GPU
 layout: `CYCLES` x (train `STEPS_PER_CYCLE` steps with the current harness, then
