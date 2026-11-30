@@ -15,6 +15,9 @@ export LADDER_ROOT="${LADDER_ROOT:-${SCRATCH:?Stampede3 SCRATCH is not set}/kril
 export LADDER_MODEL_CACHE="${LADDER_MODEL_CACHE:-${WORK:?Stampede3 WORK is not set}/krill/hf-cache}"
 export PYTHONNOUSERSITE=1 PYTHONUNBUFFERED=1
 export PIP_CACHE_DIR="${PIP_CACHE_DIR:-$LADDER_ROOT/cache/pip}"
+export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$LADDER_ROOT/cache}"
+export CONDA_PKGS_DIRS="${CONDA_PKGS_DIRS:-$LADDER_ROOT/cache/conda-pkgs}"
+export npm_config_cache="${npm_config_cache:-$LADDER_ROOT/cache/npm}"
 artifacts="${KRILL_ARTIFACTS:-${WORK:?Stampede3 WORK is not set}/krill/artifacts/whale-self-s42}"
 state="$LADDER_ROOT/runs/cycles/$run_name"
 control="$LADDER_ROOT/stampede3"
@@ -128,6 +131,13 @@ gpu_checks() {
   export LD_LIBRARY_PATH="$LADDER_ROOT/conda/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
   local python="$LADDER_ROOT/venv/bin/python"
   "$python" -c 'import torch; assert torch.cuda.device_count() == 2; print(torch.__version__, torch.version.cuda)'
+  if [[ "$mode" == compare ]]; then
+    stage "preparing vLLM inference kernels"
+    bash setup/install_gpu_kernels.sh --inference-only
+    stage "checkpoint comparison inference preflight"
+    bash setup/preflight.sh whale_self "$profile" --inference-only
+    return
+  fi
   stage "GPU kernels"
   if ! "$python" setup/check_causal_conv1d.py; then
     bash setup/install_gpu_kernels.sh
@@ -162,6 +172,18 @@ else
   exit 2
 fi
 
+if [[ "$mode" == compare ]]; then
+  # Catch an unstaged run before consuming the allocation on package installation.
+  for input in passed.json cycle-plan.json whale_self-c1-search/harness-run-dir \
+      whale_self-c1-search/passed.json whale_self-c10-search/passed.json \
+      "c10-train/checkpoints/$run_name/global_step_10/hf/.merge_complete"; do
+    if [[ ! -f "$state/$input" ]]; then
+      echo "Missing comparison input: $state/$input" >&2
+      echo "On the login node, stage the finished Modal run with tools/stage_modal_comparison.py." >&2
+      exit 1
+    fi
+  done
+fi
 prepare
 gpu_checks
 report_result=0

@@ -9,7 +9,7 @@ import sys
 import time
 
 from cycle_controller import command, set_aside, sha
-from persistent_search import PersistentSearch
+from persistent_search import PersistentSearch, checkpoint_signature
 from run_state import phase_passed, read_json, write_json
 
 CONDITIONS = {"base": "whale_qwen4b", "trained": "whale_self"}
@@ -36,8 +36,7 @@ def comparison_inputs(state, domain):
     plan = read_json(state / "cycle-plan.json")
     last = plan["cycles"]
     raw = state / f"c{last}-train/checkpoints" / state.name / f"global_step_{last * plan['steps_per_cycle']}"
-    if not (raw / "hf/.merge_complete").is_file():
-        raise ValueError(f"Missing the final merged checkpoint at {raw / 'hf'}")
+    checkpoint_signature(raw / "hf")
     first_search = state / "whale_self-c1-search"
     if not phase_passed(first_search):
         raise ValueError("Missing the verified cycle 1 search")
@@ -46,8 +45,15 @@ def comparison_inputs(state, domain):
     if not re.fullmatch(r"h[0-9]+", incumbent):
         raise ValueError(f"Invalid incumbent name: {incumbent}")
     baseline = context / "harnesses" / incumbent / "harness.py"
+    baseline_sha = sha(baseline)
+    first_result = read_json(state / "results.json")["cycles"][0]["search"]
+    if incumbent != first_result["accepted"] or baseline_sha[:12] != first_result["accepted_harness"]:
+        raise ValueError("Staged context does not contain the cycle-1 winning harness")
     test = domain / "data/chess_puzzle/lichess_puzzles_test_256.parquet"
-    digest = read_json(state / f"whale_self-c{last}-search/passed.json")["solver_weight_digest"]
+    final_search = state / f"whale_self-c{last}-search"
+    if not phase_passed(final_search):
+        raise ValueError("Missing the verified final search")
+    digest = read_json(final_search / "passed.json")["solver_weight_digest"]
     if (os.environ["WEAK_PROPOSER_MODEL"], os.environ["WEAK_PROPOSER_REVISION"]) != (
             plan["solver"], plan["solver_revision"]):
         raise ValueError("Base proposer must use the original solver revision")
@@ -55,7 +61,7 @@ def comparison_inputs(state, domain):
         "conditions": CONDITIONS, "sessions_per_condition": SESSIONS, "slots_per_session": plan["proposals"],
         "base_model": plan["solver"], "base_model_revision": plan["solver_revision"],
         "context": str(context), "fixed_solver_and_trained_proposer": str(raw),
-        "fixed_solver_weight_digest": digest, "incumbent": str(baseline), "incumbent_sha256": sha(baseline),
+        "fixed_solver_weight_digest": digest, "incumbent": str(baseline), "incumbent_sha256": baseline_sha,
         "source_test_sha256": sha(test), "source_test": str(test), "skip_test_rows": SKIP_TEST_ROWS,
         "grading_puzzles": 256 - SKIP_TEST_ROWS, "attempts_per_puzzle": 1,
     }
@@ -68,6 +74,13 @@ def slots(out, label, plan):
     if [row["session"] for row in sessions] != list(range(1, plan["sessions_per_condition"] + 1)):
         raise ValueError(f"Invalid session count for {label}")
     for row in sessions:
+        # An unsuccessful CLI call which never reached the model cannot supply
+        # evidence about its ability to propose a harness. Completed model
+        # calls may genuinely return zero candidates, which consumes the slots.
+        if (row.get("exit_code", 0) not in (0, 124) and not row["valid"] and not row.get("tool_calls")
+                and not (row.get("tokens") or {}).get("output_tokens")):
+            raise RuntimeError(f"{label} session {row['session']} failed before any model output "
+                               f"(CLI exit {row['exit_code']}); inspect {group / 'logs'}")
         names, valid = row["slots"], set(row["valid"])
         if (len(names) != plan["slots_per_session"] or len(names) != len(set(names))
                 or not all(re.fullmatch(r"h[0-9]+", name) for name in names) or not valid <= set(names)):
@@ -123,15 +136,23 @@ def evaluate(engine, sweep, directory, name, path):
     if saved is not None:
         if saved["harness_sha256"] != checksum:
             raise ValueError(f"Candidate changed after evaluation: {path}")
-        return saved
-    require_time(f"scoring {directory.name}")
-    result, = engine.score(sweep, engine.config, [(name, path)], directory / "logs")
-    outcome = {"status": result["status"], "harness_sha256": checksum}
-    if result["status"] == "evaluated":
-        score_file, = (directory / "logs/mh_val" / name).glob("*/val.json")
-        outcome["solve_rate"] = read_json(score_file)["success_rate"]
+        if saved["status"] != "evaluated" or "solved_puzzles" in saved:
+            return saved
+        # Upgrade a previous version's saved score using its original grader log.
+        if not any((directory / "logs/mh_val" / name).glob("*/val.json")):
+            return saved
+        outcome = saved
     else:
-        outcome["reason"] = result.get("reason")
+        require_time(f"scoring {directory.name}")
+        result, = engine.score(sweep, engine.config, [(name, path)], directory / "logs")
+        outcome = {"status": result["status"], "harness_sha256": checksum}
+        if result["status"] != "evaluated":
+            outcome["reason"] = result.get("reason")
+    if outcome["status"] == "evaluated":
+        score_file, = (directory / "logs/mh_val" / name).glob("*/val.json")
+        score = read_json(score_file)
+        outcome.update(solve_rate=score["success_rate"], solved_puzzles=score["solved_examples"],
+                       evaluated_puzzles=score["num_examples"])
     write_json(marker, outcome)
     return outcome
 
@@ -140,7 +161,8 @@ def grade(out, plan, engine, sweep):
     directory = out / "scores"
     baseline = evaluate(engine, sweep, directory / "incumbent", "h0", Path(plan["incumbent"]))
     baseline_rate = baseline["solve_rate"]
-    result = {"plan": plan, "incumbent_solve_rate": baseline_rate, "conditions": {}}
+    result = {"plan": plan, "incumbent_solve_rate": baseline_rate,
+              "incumbent_solved_puzzles": baseline.get("solved_puzzles"), "conditions": {}}
     total = SESSIONS * plan["slots_per_session"]
     for label in CONDITIONS:
         rows = []

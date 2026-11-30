@@ -33,10 +33,16 @@ if [[ "$PROPOSER_BACKEND" == local ]]; then
   model="$PROPOSER_MODEL_PATH"
   if [[ "$model" == "@checkpoint" ]]; then model="${checkpoint_hf:-$SOLVER_MODEL_PATH}"; fi
   tp="$PROPOSER_TP"
+  proposer_flags=(--enable-auto-tool-choice --tool-call-parser "${TOOL_CALL_PARSER:-qwen3_coder}"
+                  --reasoning-parser "${REASONING_PARSER:-qwen3}")
+  if [[ "${LADDER_PERSISTENT_SEARCH:-0}" == 1 ]]; then
+    # Match the pinned inference settings used to generate the reference feedback.
+    proposer_flags+=(--gdn-prefill-backend triton)
+    export VLLM_GPU_UTIL="${PROPOSER_GPU_UTIL:-0.75}"
+  fi
   start_vllm proposer "$model" proposer "$(seq -s, 0 $(( tp - 1 )))" "$PROPOSER_PORT" \
     "${PROPOSER_MAX_MODEL_LEN:-131072}" "$tp" 1 \
-    --enable-auto-tool-choice --tool-call-parser "${TOOL_CALL_PARSER:-qwen3_coder}" \
-    --reasoning-parser "${REASONING_PARSER:-qwen3}"
+    "${proposer_flags[@]}"
   wait_http "http://127.0.0.1:$PROPOSER_PORT/v1/models" 1800 proposer
 fi
 python "$LADDER_HOME/tools/make_litellm_config.py" > "$RUN_OUT/state/litellm.yaml"

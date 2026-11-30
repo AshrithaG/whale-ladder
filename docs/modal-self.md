@@ -82,56 +82,9 @@ python tools/modal_self.py backup "$HOME/Downloads/krill-whale-self-volume"
 
 ## 在 Stampede3 做 checkpoint 对比
 
-按两台机器的分工，在 Modal 依次运行 `pilot` 和 `resume`，直到十轮 WHALE_self 和最终测试通过，先在 Mac 上 `export` 主实验报告。保留结果 Volume，等 Stampede3 分配到节点后，单独运行原始 4B 与最终 WHALE_self 4B 的对比。两个模型读同一份第一轮搜索反馈，各有六个候选名额，最后由同一个 solver 在 240 道题上评分。
+主实验在 Modal 完成后，用现有 TACC checkout 更新当前分支。排队期间在登录节点用 `tools/stage_modal_comparison.py` 从 Modal 直接下载第十轮模型、第一轮反馈和通过记录到 `$SCRATCH`。脚本会调整反馈目录的绝对路径并验证文件。模型不经过 Mac。
 
-迁移时可以只取对比和出报告用到的文件。下面的两列分别是 Modal 结果 Volume 内的位置和 Stampede3 上的放置位置。两边 `name=whale_self-stampede3-self-matched-s42`，Stampede3 的 `state=$SCRATCH/krill/whale-self-s42/runs/cycles/$name`。使用与 Modal 主实验一致的代码版本，将输入转移并核对后再启动 compare。
-
-| Modal 输入 | Stampede3 位置 |
-| --- | --- |
-| `/cycles/$name/c10-train/checkpoints/$name/global_step_10/hf/`，包含权重、tokenizer 和隐藏文件 `.merge_complete` | `$state/c10-train/checkpoints/$name/global_step_10/hf/` |
-| `/cycles/$name/` 下的 `passed.json`、`cycle-plan.json`、`results.json`、`timing-report.json`、`final-harness.py` 和 `provenance-*.json` | 放在 `$state/` 下，保留原名 |
-| `whale_self-c1-search/passed.json` 和 `whale_self-c10-search/passed.json` | 保留在 `$state/` 下的同名子目录 |
-| 读取 `/cycles/$name/whale_self-c1-search/harness-run-dir`，取其指向的 `/harness-runs/<该次搜索目录名>/` 整个目录 | 例如放到 `$state/whale_self-c1-search/context/`，把 TACC 副本的 `harness-run-dir` 写成这个目录在 TACC 上的绝对路径 |
-
-转移后可先在 Stampede3 登录节点检查第一轮反馈路径和主实验记录。以下命令使用默认运行目录，校验在前台执行。
-
-```bash
-name=whale_self-stampede3-self-matched-s42
-state="$SCRATCH/krill/whale-self-s42/runs/cycles/$name"
-python3 - "$state" <<'PY'
-import json
-import re
-import sys
-from pathlib import Path
-
-state = Path(sys.argv[1]).resolve()
-first = state / "whale_self-c1-search"
-context = first / "context"
-model = state / "c10-train/checkpoints" / state.name / "global_step_10/hf"
-for phase in (state, first, state / "whale_self-c10-search"):
-    if json.loads((phase / "passed.json").read_text()).get("passed") is not True:
-        sys.exit(f"Missing passing result in {phase}")
-incumbent = (context / "logs/accepted_harness.txt").read_text().strip()
-if not re.fullmatch(r"h[0-9]+", incumbent) or not (context / "harnesses" / incumbent / "harness.py").is_file():
-    sys.exit("Missing accepted harness")
-for filename in (".merge_complete", "config.json", "tokenizer_config.json"):
-    if not (model / filename).is_file():
-        sys.exit(f"Missing {model / filename}")
-shards = list(model.glob("*.safetensors"))
-if not shards or any(p.stat().st_size == 0 for p in shards):
-    sys.exit("Missing or empty model weights")
-pointer = first / "harness-run-dir"
-if pointer.exists():
-    if pointer.read_text().strip() != str(context):
-        sys.exit(f"Existing search at {pointer} points elsewhere. Check the destination.")
-else:
-    with pointer.open("x") as stream:
-        print(context, file=stream)
-print("Comparison inputs located")
-PY
-```
-
-在已分配的 H100 节点、项目根目录执行 `bash ladder/run_stampede3_self.sh compare`。启动器会准备固定版本的原始 4B 和棋题，评分时还会核对最终模型的权重摘要。中断后在下一次 allocation 用相同的目录重跑 `compare`，已经保存的提案批次和候选评分会被复用。最终合并报告由 TACC 写到 `$WORK/krill/artifacts/whale-self-s42/`。
+[Stampede3 checkpoint 对比操作步骤](stampede3.md#run-only-the-checkpoint-comparison-after-modal-training) 包含迁移、可选 CPU 准备、H100 节点的 `compare` 命令、进度查看及结果位置。两组各有六个提案名额，固定 solver 在相同的 240 道题上评分。最终汇总 CSV、12 个名额的明细 CSV 和 JSON 保存在 `$WORK/krill/artifacts/whale-self-s42/`。
 
 ### 如果选择在 Modal 做对比
 

@@ -2,13 +2,69 @@
 
 The full run matches the DeepSeek schedule with seed 42, 10 cycles, one RSFT update per cycle on 256 puzzles × 8 attempts, two search iterations with three candidate slots each, and a final 256 × 8 test. WHALE self uses the freshly trained 4B checkpoint to propose in each cycle. The Stampede3 launcher uses two H100s on a whole-node allocation to match the training and scoring layout.
 
-## On the login node
+## Run only the checkpoint comparison after Modal training
 
-Set up GitHub SSH access with a key belonging to your own GitHub account. Test it with `ssh -T git@github.com`. Then clone the course team branch and start a tmux session before joining the queue.
+The completed Modal run provides the cycle-10 model and the cycle-1 search feedback. The proposed experiment compares the original 4B and the trained 4B on the same feedback. The frozen cycle-10 solver grades the incumbent and eligible proposals on 240 puzzles with one attempt each.
+
+### While the H100 job is pending
+
+Use a second window in the existing `krill` tmux session on `login2`. Once the updated branch is on GitHub, update the HTTPS checkout already at `$WORK/krill/whale-ladder`.
+
+```bash
+cd "$WORK/krill/whale-ladder"
+git switch yubo/stampede3-whale-self
+git pull --ff-only
+```
+
+Install the transfer client once. The TACC `python` module provides Conda. The client uses its own environment under `$WORK`. If authentication is needed, open the printed URL on your laptop and select the Modal workspace holding Yubo’s run (`yuboc`, environment `main`).
+
+```bash
+module load python
+client="$WORK/krill/modal-client"
+if [[ ! -x "$client/bin/python" ]]; then
+  CONDA_PKGS_DIRS="$SCRATCH/krill/cache/conda-pkgs" conda create -y -p "$client" --override-channels -c conda-forge python=3.11 pip
+fi
+"$client/bin/python" -m pip install --no-cache-dir 'modal==1.6.3'
+"$client/bin/modal" token info || "$client/bin/modal" token new
+"$client/bin/python" tools/stage_modal_comparison.py
+```
+
+Wait for `Comparison inputs ready`. The client downloads about 10.48 GB directly from the Modal results Volume to Stampede3 scratch. It preserves the full model directory, rewrites the cycle-1 feedback path for TACC, and verifies the model layout, receipts and harness hashes before publishing the run directory. Repeat the same staging command after an interrupted transfer. Completed files are reused; the active file starts again. To recheck the inputs offline, run `"$client/bin/python" tools/stage_modal_comparison.py --check`.
+
+**Optional CPU preparation.** With time before the H100 start, use a CPU allocation for package installation, base weights and the matched puzzle splits. After the transfer succeeds, this command submits a separate CPU job against Yubo’s allocation. It is optional and uses TACC SUs.
+
+```bash
+sbatch -A TG-CIS262077 -p skx-dev -N 1 -n 1 -t 02:00:00 \
+  -J krill-prepare -o "$WORK/krill/prepare-%j.log" \
+  --wrap='bash -l "$WORK/krill/whale-ladder/ladder/run_stampede3_self.sh" prepare'
+```
+
+The preparation log ends with `CPU preparation complete`. The CPU job and the H100 launcher share the same environment and lock. If the CPU job is still running when H100 starts, wait for it to exit before running the command below. If you skip the CPU job, the H100 launcher installs the environment during the allocation.
+
+### In the H100 compute shell
+
+```bash
+cd "$WORK/krill/whale-ladder"
+bash ladder/run_stampede3_self.sh compare
+```
+
+The launcher checks the node and driver, prepares vLLM kernels, verifies the inference environment, then generates and grades proposals. From the other tmux window, use `bash ladder/run_stampede3_self.sh status --watch` in the checkout. At the 30-minute walltime reserve the comparison stops starting new groups or scores. On a later H100 allocation repeat `compare` with the same checkout and scratch paths. Each completed two-session proposer group and each completed candidate score can be reused.
+
+After a successful run, open these files in `$WORK/krill/artifacts/whale-self-s42/`.
+
+| File | Contents |
+| --- | --- |
+| `checkpoint-comparison-summary.csv` | One row each for the base and trained proposer. Reports requested, valid and evaluated counts, incumbent score, mean and best scores of evaluated candidates, and gains in percentage points. |
+| `checkpoint-comparison-slots.csv` | All 12 slots, with status, rejection reason when available, and puzzle counts, scores and gains when measured. |
+| `checkpoint-comparison.json` | Full experiment plan, incumbent result and both sets of candidate outcomes. |
+
+## Start a fresh training run on the login node
+
+For a fresh checkout, clone the course team branch and start a tmux session before joining the queue.
 
 ```bash
 mkdir -p "$WORK/krill"
-git clone --branch yubo/stampede3-whale-self git@github.com:AshrithaG/whale-ladder.git "$WORK/krill/whale-ladder"
+git clone --branch yubo/stampede3-whale-self https://github.com/AshrithaG/whale-ladder.git "$WORK/krill/whale-ladder"
 hostname -f
 tmux new -As krill
 ```

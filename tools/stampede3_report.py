@@ -8,6 +8,7 @@ import re
 import shutil
 import sys
 import tarfile
+from tempfile import NamedTemporaryFile
 import time
 
 from run_state import phase_passed, read_json
@@ -43,8 +44,11 @@ def progress_line(directory):
 def snapshot(state, control, comparison):
     plan = read_json(state / "cycle-plan.json") or {}
     total = plan.get("cycles", 10)
-    complete = sum(phase_passed(state / f"c{i}-train") and
-                   phase_passed(state / f"whale_self-c{i}-search") for i in range(1, total + 1))
+    # A completed Modal run can be staged without its individual training directories.
+    complete = total if phase_passed(state) else sum(
+        phase_passed(state / f"c{i}-train") and phase_passed(state / f"whale_self-c{i}-search")
+        for i in range(1, total + 1)
+    )
     lines = [f"whale_self [{bar(complete, total)}] {complete}/{total} cycles",
              read_text(control / "stage") or "Waiting for launcher"]
     status = read_text(state / "status")
@@ -153,6 +157,58 @@ def archive(path, files, *, compress=True):
         temporary.unlink(missing_ok=True)
 
 
+def write_csv(path, headers, rows):
+    stream = NamedTemporaryFile(mode="w", newline="", dir=path.parent, delete=False)
+    temporary = Path(stream.name)
+    try:
+        with stream:
+            writer = csv.writer(stream)
+            writer.writerow(headers)
+            writer.writerows(rows)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def percent(fraction):
+    return None if fraction is None else round(100 * fraction, 6)
+
+
+def export_comparison(comparison, destination):
+    source = comparison / "results.json"
+    result = read_json(source)
+    plan = result["plan"]
+    incumbent = result["incumbent_solve_rate"]
+    summary, slots = [], []
+    for label, condition in result["conditions"].items():
+        scored = [row["solve_rate"] for row in condition["slots"] if row["status"] == "evaluated"]
+        mean = sum(scored) / len(scored) if scored else None
+        summary.append((label, condition["requested"], condition["valid"], condition["evaluated"],
+                        plan["grading_puzzles"], plan["attempts_per_puzzle"], result.get("incumbent_solved_puzzles"),
+                        percent(incumbent),
+                        percent(mean), percent(max(scored, default=None)),
+                        percent(condition["mean_gain_of_evaluated"]), percent(condition["best_gain_of_evaluated"])))
+        for row in condition["slots"]:
+            slots.append((label, row["session"], row["harness"], row["status"], row.get("solved_puzzles"),
+                          row.get("evaluated_puzzles"), percent(row.get("solve_rate")), percent(row.get("gain")),
+                          row.get("reason"), row.get("harness_sha256")))
+
+    json_name = "checkpoint-comparison.json"
+    summary_name = "checkpoint-comparison-summary.csv"
+    slots_name = "checkpoint-comparison-slots.csv"
+    write_csv(destination / summary_name, [
+        "proposer", "requested_slots", "valid_proposals", "evaluated_proposals", "grading_puzzles",
+        "attempts_per_puzzle", "incumbent_solved_puzzles", "incumbent_solve_percent", "mean_evaluated_solve_percent",
+        "best_evaluated_solve_percent", "mean_evaluated_gain_pp", "best_evaluated_gain_pp",
+    ], summary)
+    write_csv(destination / slots_name, [
+        "proposer", "session", "candidate", "status", "solved_puzzles", "evaluated_puzzles", "solve_percent",
+        "gain_pp", "reason", "harness_sha256",
+    ], slots)
+    shutil.copy2(source, destination / json_name)
+    return [json_name, summary_name, slots_name]
+
+
 def export_report(state, comparison, destination, result):
     rows, mean, best = chart_metrics(result)
     destination.mkdir(parents=True, exist_ok=True)
@@ -172,8 +228,7 @@ def export_report(state, comparison, destination, result):
     plot(destination, rows, mean, best)
     names += ["metrics.csv", "whale-self.png", "whale-self.pdf", "provenance"]
     if phase_passed(comparison):
-        shutil.copy2(comparison / "results.json", destination / "checkpoint-comparison.json")
-        names.append("checkpoint-comparison.json")
+        names.extend(export_comparison(comparison, destination))
     package = destination / "whale-self-report.tar.gz"
     archive(package, [(destination / name, name) for name in names])
     print(package)
