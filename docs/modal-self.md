@@ -46,7 +46,17 @@ python tools/modal_self.py watch
 
 单任务固定两张 H100 80 GB、24 个物理 CPU 核、256 GiB RAM。按现有价格约 $11.08/小时。第一轮执行限时两小时（约 $22.15），连同预留的 10 分钟启动时间按约 $24 规划。启动器的累计预算为 **11 小时，约 $121.84**，每次另从这 11 小时中预留 10 分钟给容器启动。正常结束的尝试使用记录的实际执行时长，强停后缺少结束记录的尝试计入整段申请。实际账单另含镜像准备、存储和传输，以 Modal 为准。[Modal 定价](https://modal.com/pricing)
 
-第一轮失败或超时，先查看阶段日志处理原因。再次运行 `pilot` 会读取已经通过的阶段。如果第一轮已核对通过、App 显示 `stopped`，先看第一轮用时、账户余额和 `status` 显示的下一次可用时长，再续跑。例如，选择最多八小时：
+第一轮失败或超时，先查看阶段日志处理原因。`proposer-check` 的 `check_workdir/check_result.json` 会记录预期文件、模型请求写入的路径和实际读回结果。若写入检查失败且正式训练尚未开始，提交修复后，在 Mac 上执行：
+
+```bash
+python tools/modal_self.py refresh
+```
+
+`refresh` 使用 `.candidate-control/modal-self/cpu.json` 记录的原镜像。在原镜像上更新 Git 代码，用 CPU 离线复验原来的依赖、棋题和模型权重，并让独立的 Node 进程在实际结果卷写入一个临时文件，由 Python 读回。CPU 验证可能产生费用。验证成功才会保存新凭据，旧凭据另存为 `cpu-im-*.json`。找不到原凭据或安装输入已变化时会直接报错。有已有凭据时，`prepare` 也会进入这一复用流程。
+
+看到 `CPU refresh passed` 或 `CPU refresh already passed` 后，可单独运行 `pilot`。真实 4B 调用 Write 的结果由 GPU 预检验证。上一次容器退出时装在临时盘的 GPU 内核会在新容器里重新准备。原结果卷、失败日志和预算记录会保留。正式训练开始后，续跑须使用相同的实验版本。
+
+如果第一轮已核对通过、App 显示 `stopped`，先看第一轮用时、账户余额和 `status` 显示的下一次可用时长，再续跑。例如，选择最多八小时：
 
 ```bash
 python tools/modal_self.py resume --hours 8

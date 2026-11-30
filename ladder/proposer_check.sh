@@ -42,42 +42,7 @@ work="$RUN_OUT/check_workdir"
 rm -rf "$work"; mkdir -p "$work"
 cd "$DOMAIN_DIR"
 status=0
-python - "$work" <<'PY' || status=$?
-import json, sys, time
-from pathlib import Path
-from meta_harness import claude_wrapper
-
-work = Path(sys.argv[1])
-prompt = (
-    "Use the Write tool to create a file named check.txt in the current directory "
-    "whose entire content is the single word ladder. Then reply with the single word DONE."
-)
-t0 = time.time()
-result = claude_wrapper.run(
-    prompt=prompt,
-    model="ladder-proposer",
-    allowed_tools=["Read", "Write", "Edit", "Glob", "Grep"],
-    cwd=str(work),
-    log_dir=str(work / "claude_sessions"),
-    name="proposer-check",
-    timeout_seconds=900,
-)
-target = work / "check.txt"
-ok_file = target.exists() and target.read_text().strip() == "ladder"
-summary = {
-    "exit_code": result.exit_code,
-    "wrote_file_correctly": ok_file,
-    "final_text": result.text.strip()[:200],
-    "tool_calls": [tc.name for tc in result.tool_calls],
-    "tool_errors": sum(1 for tc in result.tool_calls if tc.is_error),
-    "token_usage": result.token_usage,
-    "seconds": round(time.time() - t0, 1),
-    "stderr_tail": result.stderr[-800:],
-}
-print(json.dumps(summary, indent=2))
-(work / "check_result.json").write_text(json.dumps(summary, indent=2))
-sys.exit(0 if (result.exit_code == 0 and ok_file) else 1)
-PY
+python "$LADDER_HOME/tools/check_proposer_write.py" "$work" || status=$?
 if (( status == 0 )); then
   ladder_log "PASS: $ARM proposer path works (result in $work/check_result.json)"
 else

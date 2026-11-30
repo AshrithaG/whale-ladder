@@ -56,7 +56,7 @@ def prepare_plan(trial, cpu_receipt=None, arm='whale_qwen4b', profile='modal-smo
     if not (home / 'ladder/profiles' / f'{profile}.env').is_file():
         raise ValueError(f'No profile ladder/profiles/{profile}.env')
     image_id, runtime_revision = IMAGE_ID, RUNTIME_REVISION
-    model_volume_id = None
+    model_volume_id = results_volume_id = None
     if cpu_receipt:
         prepared = json.loads(cpu_receipt.read_text())
         if prepared.get('cpu_installation_passed') is not True:
@@ -68,6 +68,7 @@ def prepare_plan(trial, cpu_receipt=None, arm='whale_qwen4b', profile='modal-smo
         if prepared.get('revision', runtime_revision) != runtime_revision:
             raise ValueError('CPU receipt source revision differs from the audited image')
         model_volume_id = prepared.get('model_volume_id')
+        results_volume_id = prepared.get('write_probe_volume_id')
     if not re.fullmatch(r'[0-9a-f]{40}', runtime_revision):
         raise ValueError('CPU runtime must use a full commit SHA')
     def git(*args):
@@ -89,7 +90,7 @@ def prepare_plan(trial, cpu_receipt=None, arm='whale_qwen4b', profile='modal-smo
         launcher_sha256={n: hashlib.sha256(s.encode()).hexdigest() for n, s in sources.items()},
         runtime_source_sha256=hashes, resources=resources,
         results_volume=f'whale-ladder-gpu-{trial}', models_volume='whale-ladder-candidate-models',
-        model_volume_id=model_volume_id,
+        model_volume_id=model_volume_id, results_volume_id=results_volume_id,
         mount='/opt/whale-work/runs', arm=arm, profile=profile, attempt=attempt,
         api_secret=API_SECRET if arm == 'whale_deepseek' else None,
         schedule=profile_schedule(home, profile),
@@ -216,6 +217,13 @@ def run_gpu(plan, sources, results):
             results.commit()
         print(f'Modal validation phase ended: {name}; exit={status}', flush=True)
         if status:
+            if name == 'proposer-check' and self_mode:
+                check = control / 'proposer-check/check_workdir/check_result.json'
+                if check.is_file():
+                    result = json.loads(check.read_text())
+                    if result.get('wrote_file_correctly') is False and 'write_paths' in result:
+                        raise RuntimeError(f"Proposer Write check failed: expected {result['expected_file']!r} "
+                                           f"with content 'ladder'; requested paths: {result['write_paths']!r}")
             raise subprocess.CalledProcessError(status, argv)
 
     try:
@@ -321,6 +329,25 @@ def run_gpu(plan, sources, results):
     return dict(results_volume=plan['results_volume'], execution_completed=self_mode != 'pilot', raw_audit_required=True)
 
 
+def check_previous_attempt(results, entries, prior, plan):
+    if prior['attempt'] >= plan['attempt']:
+        raise ValueError('Attempt number conflicts with the saved experiment')
+    if prior['runtime_revision'] == plan['runtime_revision']:
+        return
+    # A corrected smoke check can use a new image before any scientific work.
+    # Old attempts stay on this Volume and still count toward the local budget.
+    if (prior.get('self_mode') == plan['self_mode'] == 'pilot'
+            and not entries.intersection({'cycles', 'self-proposer-verified.json', 'self-pilot-passed.json'})
+            and all(prior[key] == plan[key] for key in ('trial', 'arm', 'profile', 'schedule', 'model_volume_id'))):
+        try:
+            status = json.loads(b''.join(results.read_file('/modal-control/status.json')))
+        except FileNotFoundError:
+            status = {}
+        if status.get('state') == 'failed' and status.get('phase') == 'proposer-check':
+            return
+    raise ValueError('Prepared revision conflicts with the saved experiment')
+
+
 def launch(plan, sources, receipt):
     import modal
 
@@ -333,6 +360,10 @@ def launch(plan, sources, receipt):
         if models.object_id != plan['model_volume_id']:
             raise ValueError('Model Volume differs from CPU preparation. Check your Modal workspace and environment.')
     results = modal.Volume.from_name(plan['results_volume'], create_if_missing=not attempt, version=2)
+    if plan.get('results_volume_id'):
+        results.hydrate()
+        if results.object_id != plan['results_volume_id']:
+            raise ValueError('Results Volume differs from the CPU write probe. Check workspace and environment.')
     entries = {Path(e.path).name for e in results.listdir('/')}
     if not attempt and entries:
         raise ValueError('Results Volume is not empty; inspect the previous invocation, then resume '
@@ -345,8 +376,7 @@ def launch(plan, sources, receipt):
     if plan.get('self_mode'):
         if 'modal-control' in entries:
             prior = json.loads(b''.join(results.read_file('/modal-control/plan.json')))
-            if prior['attempt'] >= attempt or prior['runtime_revision'] != plan['runtime_revision']:
-                raise ValueError('Attempt number or prepared revision conflicts with the saved experiment')
+            check_previous_attempt(results, entries, prior, plan)
         ready = 'self-pilot-passed.json' in entries
         if ready and plan['self_mode'] == 'pilot':
             raise ValueError('Pilot already passed; use resume')

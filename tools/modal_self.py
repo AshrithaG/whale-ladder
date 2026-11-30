@@ -135,7 +135,7 @@ def export(volume):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='action', required=True)
-    for action in ('plan', 'prepare', 'pilot', 'status', 'watch', 'logs', 'stop', 'export'):
+    for action in ('plan', 'prepare', 'refresh', 'pilot', 'status', 'watch', 'logs', 'stop', 'export'):
         sub.add_parser(action)
     for action in ('resume', 'compare'):
         sub.add_parser(action).add_argument('--hours', type=float, required=True)
@@ -150,8 +150,15 @@ def main():
         print(json.dumps(profile_schedule(REPO, PROFILE), indent=2))
         print(f'whale_self, seed 42, two H100s, pilot up to 2h; cumulative execution limit 11h (~${11*HOURLY_ESTIMATE_USD:.2f}).')
         return
-    if action == 'prepare':
-        child('modal_candidate.py', '--fingerprint', '91c2fe70efad772c', '--output', CPU)
+    if action in ('prepare', 'refresh'):
+        with (LOCAL / 'submit.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if CPU.is_file():
+                child('modal_gpu_image.py', '--output', CPU, '--self-results-volume', VOLUME)
+            elif action == 'refresh':
+                raise ValueError('No saved CPU receipt to refresh. Check the checkout and workspace.')
+            else:
+                child('modal_candidate.py', '--fingerprint', '91c2fe70efad772c', '--output', CPU)
         return
     import modal
     volume = modal.Volume.from_name(VOLUME)

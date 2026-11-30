@@ -3,6 +3,8 @@ import csv
 import importlib.util
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -31,6 +33,79 @@ class MemoryVolume:
 
 
 class SelfRunTests(unittest.TestCase):
+    def test_refresh_inherits_the_saved_image_and_preserves_receipt_on_failure(self):
+        sdk = Mock()
+        spec = importlib.util.spec_from_file_location('self_cpu_image', runner.REPO / 'tools/modal_gpu_image.py')
+        refresh = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, {'modal': sdk}):
+            spec.loader.exec_module(refresh)
+        with tempfile.TemporaryDirectory() as temp:
+            repo = Path(temp) / 'repo'
+            repo.mkdir()
+            def git(*args):
+                return subprocess.check_output(['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
+                                                *args], cwd=repo, text=True, stderr=subprocess.STDOUT).strip()
+            git('init', '-q')
+            git('commit', '--allow-empty', '-qm', 'prepared image')
+            base = git('rev-parse', 'HEAD')
+            git('commit', '--allow-empty', '-qm', 'runtime fix')
+            fixed = git('rev-parse', 'HEAD')
+            audit = dict(cpu_installation_passed=True, installed_packages={'torch': 'test'},
+                         dataset_sha256={'test': 'abc'}, data_fingerprint='data', model='solver',
+                         model_revision='pinned', model_weight_bytes=100, whale_revision='whale', constraint_sha256='pin')
+            parent = dict(audit, revision=base, source_revision=base, modal_image_id='im-existing', base_image='cuda',
+                          model_volume='whale-ladder-candidate-models', model_volume_id='vo-model')
+            receipt = Path(temp) / 'cpu.json'
+            receipt.write_text(json.dumps(parent))
+            sdk.Volume.from_name.side_effect = lambda name, **kw: Mock(object_id='vo-model' if name == parent['model_volume'] else 'vo-results')
+            image = sdk.Image.from_id.return_value.add_local_file.return_value.run_commands.return_value.run_function.return_value
+            image.object_id = 'im-fixed'
+            remote = sdk.App.return_value.function.return_value.return_value.remote
+            # Plain mocks need an actual context manager for the app/output.
+            from contextlib import nullcontext
+            sdk.enable_output.side_effect = nullcontext
+            sdk.App.return_value.run.side_effect = nullcontext
+            with patch.object(refresh, '__file__', str(repo/'tools/modal_gpu_image.py')):
+                remote.return_value = dict(audit, revision=fixed, model_weight_bytes=99)
+                with self.assertRaisesRegex(ValueError, 'Refreshed CPU audit'):
+                    refresh.prepare(receipt, results_volume='results')
+                self.assertEqual(json.loads(receipt.read_text()), parent)
+                remote.return_value = dict(audit, revision=fixed)
+                refresh.prepare(receipt, results_volume='results')
+                self.assertEqual(json.loads(receipt.with_name('cpu-im-existing.json').read_text()), parent)
+                record = json.loads(receipt.read_text())
+                self.assertEqual((record['source_revision'], record['parent_image_id'], record['modal_image_id'],
+                                  record['write_probe_volume_id']), (fixed, 'im-existing', 'im-fixed', 'vo-results'))
+                refresh.prepare(receipt, results_volume='results')
+                self.assertEqual(remote.call_count, 2)
+                (repo/'setup').mkdir()
+                (repo/'setup/install.sh').touch()
+                git('add', 'setup')
+                git('commit', '-qm', 'changed installation')
+                with self.assertRaisesRegex(ValueError, 'installation inputs changed'):
+                    refresh.prepare(receipt, results_volume='results')
+            self.assertTrue(all(c.args == ('im-existing',) for c in sdk.Image.from_id.call_args_list))
+            sdk.Image.from_registry.assert_not_called()
+            self.assertNotIn('gpu', sdk.App.return_value.function.call_args.kwargs)
+
+    @unittest.skipUnless(shutil.which('node'), 'Node required for the CPU mount probe')
+    def test_refresh_write_probe_reads_mounted_weights_and_cleans_up_the_volume(self):
+        with patch.dict(sys.modules, {'modal': Mock()}):
+            import modal_gpu_image
+            with tempfile.TemporaryDirectory() as temp, patch.object(sys, 'path', list(sys.path)):
+                root = Path(temp)
+                (root/'__modal/volumes/vo-test').mkdir(parents=True)
+                (root/'runs').symlink_to(root/'__modal/volumes/vo-test', target_is_directory=True)
+                (root/'venv/bin').mkdir(parents=True)
+                (root/'venv/bin/node').symlink_to(shutil.which('node'))
+                snapshot = root/'hf/hub/models--demo/snapshots/pin'
+                snapshot.mkdir(parents=True)
+                (snapshot/'model.safetensors').write_bytes(b'weights')
+                audit = {'model': 'demo', 'model_revision': 'pin', 'model_weight_bytes': 7}
+                (root/'cpu-ready.json').write_text(json.dumps(audit))
+                self.assertEqual(modal_gpu_image.verify_self_mount(root, runner.REPO, root/'hf'), audit)
+                self.assertFalse(list((root/'runs').iterdir()))
+
     def test_cpu_receipt_checks_actual_mounted_weights_after_image_build(self):
         spec = importlib.util.spec_from_file_location('cpu_prepare_test', runner.REPO / 'tools/modal_candidate.py')
         module = importlib.util.module_from_spec(spec)
@@ -62,6 +137,16 @@ class SelfRunTests(unittest.TestCase):
             sdk.Volume.from_name.assert_called_once_with('cached')
             sdk.App.assert_not_called()
 
+    def test_replaced_results_volume_stops_before_gpu_after_cpu_write_probe(self):
+        sdk = Mock()
+        sdk.Volume.from_name.side_effect = [Mock(object_id='vo-models'), Mock(object_id='vo-replaced')]
+        plan = dict(attempt=1, models_volume='models', results_volume='results',
+                    model_volume_id='vo-models', results_volume_id='vo-probed')
+        with tempfile.TemporaryDirectory() as temp, patch.dict(sys.modules, {'modal': sdk}):
+            with self.assertRaisesRegex(ValueError, 'Results Volume differs'):
+                modal_gpu.launch(plan, {}, Path(temp) / 'attempt.json')
+        sdk.App.assert_not_called()
+
     def test_previous_pilot_blocks_duplicate_or_premature_gpu_submission(self):
         prior = {'attempt': 0, 'runtime_revision': 'abc'}
         for mode, records in [('resume', {}), ('pilot', {'/self-pilot-passed.json': {'cycle': 1}}),
@@ -84,6 +169,25 @@ class SelfRunTests(unittest.TestCase):
                                '/modal-control-attempt0/runtime.json': {'elapsed_seconds': 2500}})
         history = [{'plan': {'resources': {'timeout': 7200, 'startup_timeout': 600}, 'attempt': i}} for i in range(3)]
         self.assertEqual(runner.budget_used(volume, history), 2500 + 7200 + 101 + 3*600)
+
+    def test_image_change_only_after_failed_pretraining_write_check(self):
+        prior = dict(self_mode='pilot', trial='test', arm='whale_self', profile=runner.PROFILE,
+                     schedule={'cycles': 10}, model_volume_id='vo-models', attempt=0, runtime_revision='old')
+        plan = dict(prior, attempt=1, runtime_revision='fixed')
+        volume = MemoryVolume({'/modal-control/status.json': {'state': 'failed', 'phase': 'proposer-check'}})
+        entries = {'modal-control', 'harness-runs', 'preflight'}
+        modal_gpu.check_previous_attempt(volume, entries, prior, plan)
+        for invalid in ({'attempt': 0}, {'self_mode': 'resume'}, {'schedule': {'cycles': 1}},
+                        {'model_volume_id': 'vo-other'}):
+            with self.assertRaises(ValueError):
+                modal_gpu.check_previous_attempt(volume, entries, prior, dict(plan, **invalid))
+        for existing in ('cycles', 'self-proposer-verified.json', 'self-pilot-passed.json'):
+            with self.assertRaises(ValueError):
+                modal_gpu.check_previous_attempt(volume, entries | {existing}, prior, plan)
+        for status in ({}, {'state': 'running', 'phase': 'proposer-check'}, {'state': 'failed', 'phase': 'cycles'}):
+            with self.assertRaises(ValueError):
+                modal_gpu.check_previous_attempt(MemoryVolume({'/modal-control/status.json': status}),
+                                                 entries, prior, plan)
 
     def test_budget_and_live_app_block_submission(self):
         with tempfile.TemporaryDirectory() as temp:
