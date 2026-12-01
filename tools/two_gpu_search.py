@@ -452,8 +452,8 @@ class Experiment:
             '--proposer-effort','','--propose-timeout',os.environ.get('PROPOSER_TIMEOUT','1200'),
             '--early-stop-success-rate','0']
         args = mh.parse_args()
-        run_dir = mh.get_run_dir(run_name).resolve()
-        (self.out/'harness-run-dir').write_text(str(run_dir)+'\n')
+        run_dir = mh.get_run_dir(run_name).absolute()
+        (self.out/'harness-run-dir').write_text(str(run_dir.resolve())+'\n')
         sweep = mh.run_sweep
         def bounded_validation(run_dir, name):
             return validate_candidate(run_dir, name, module=mh.__name__, prompt_only=mh.PROMPT_ONLY)

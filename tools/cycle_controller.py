@@ -20,10 +20,7 @@ import uuid
 from persistent_search import PersistentSearch
 from candidate_containment import validate_candidate
 from qwen27b_reasoning import reasoning_effort
-
-
-def write(path, value):
-    path.write_text(json.dumps(value, indent=2) + '\n')
+from run_state import phase_passed as phase_ok, write_json as write
 
 
 def sha(path):
@@ -35,9 +32,7 @@ def timed(state, phase):
     """Sequential controller boundaries; inner trainer/search timers can overlap."""
     started, clock = time.time(), time.monotonic()
     record = dict(phase=phase, started_unix=started, status='running')
-    temporary = state / 'current-phase.tmp'
-    write(temporary, record)
-    temporary.replace(state / 'current-phase.json')
+    write(state / 'current-phase.json', record)
     try:
         yield
     except BaseException as exc:
@@ -49,13 +44,7 @@ def timed(state, phase):
         record.update(ended_unix=time.time(), elapsed_seconds=time.monotonic() - clock)
         with (state / 'phase-timing.jsonl').open('a') as log:
             log.write(json.dumps(record) + '\n')
-        write(temporary, record)
-        temporary.replace(state / 'current-phase.json')
-
-
-def phase_ok(path):
-    receipt = path / 'passed.json'
-    return receipt.is_file() and json.loads(receipt.read_text()).get('passed') is True
+        write(state / 'current-phase.json', record)
 
 
 def set_aside(path):
@@ -63,6 +52,16 @@ def set_aside(path):
         destination = path.with_name(path.name + f'.unfinished-{time.time_ns()}')
         path.rename(destination)
         return destination
+
+
+def persist_phase():
+    """The Modal parent acknowledges a durable Volume commit before we continue."""
+    marker = os.environ.get('LADDER_COMMIT_REQUEST')
+    if marker:
+        request = Path(marker)
+        request.touch(exist_ok=False)
+        while request.exists():
+            time.sleep(0.25)
 
 
 def command(args, env=None):
@@ -223,7 +222,8 @@ def run(arm, profile):
         raise ValueError('Saved cycle plan differs; use a new output root for a changed experiment')
     if not plan_path.exists() and any(state.glob('c*-train')):
         raise ValueError('Existing outputs were produced by another runner; use a new output root')
-    write(plan_path, plan)
+    if not plan_path.exists():
+        write(plan_path, plan)
     (state / 'passed.json').unlink(missing_ok=True)
     invocation = uuid.uuid4().hex[:12]
     if os.environ.get('LADDER_MEDIUM_WRITE_GATE', '0') == '1':
@@ -257,6 +257,11 @@ def run(arm, profile):
         with (state / 'cycles.log').open('a') as log:
             log.write(f"[cycles {time.strftime('%FT%TZ', time.gmtime())}] {text}\n")
         print(text, flush=True)
+
+    def require_time(phase):
+        deadline = os.environ.get('LADDER_PHASE_DEADLINE_UNIX')
+        if deadline and time.time() >= int(deadline):
+            raise RuntimeError(f'Walltime reserve reached before {phase}; resume with the same plan and output directory')
 
     def train(directory, mode, checkpoint=None, receipt=None):
         env = dict(os.environ, HYBRID_RUN_NAME=name if mode == 'train' else name + '-test',
@@ -332,12 +337,14 @@ def run(arm, profile):
             used = state / f'c{cycle}-trained-with.py'
             inputs = dict(harness_sha256=sha(harness), resume_checkpoint=str(previous) if previous else None)
             input_marker = state / f'c{cycle}-train-inputs.json'
-            if phase_ok(train_dir):
+            training_reused = phase_ok(train_dir)
+            if training_reused:
                 verify_inputs(input_marker, inputs)
                 if sha(used) != inputs['harness_sha256']:
                     raise ValueError('Completed training phase has different incoming harness')
                 status(f'cycle {cycle}: training already passed')
             else:
+                require_time(f'cycle {cycle} training')
                 preserve_unfinished(train_dir)
                 train_dir.mkdir(parents=True)
                 shutil.copyfile(harness, used)
@@ -372,6 +379,8 @@ def run(arm, profile):
             checkpoint = train_dir / 'checkpoints' / name / f'global_step_{cycle * steps}'
             if not (checkpoint / 'actor').is_dir() or not (checkpoint / 'data.pt').is_file():
                 raise RuntimeError(f'Missing resume checkpoint: {checkpoint}')
+            if not training_reused:
+                persist_phase()
             if arm == 'rsft_only':
                 previous = checkpoint
                 status(f'cycle {cycle}: training completed; no harness search')
@@ -379,10 +388,12 @@ def run(arm, profile):
             search = state / f'{arm}-c{cycle}-search'
             search_inputs = dict(checkpoint=str(checkpoint), harness_sha256=sha(harness))
             search_marker = state / f'c{cycle}-search-inputs.json'
-            if phase_ok(search):
+            search_reused = phase_ok(search)
+            if search_reused:
                 verify_inputs(search_marker, search_inputs)
                 status(f'cycle {cycle}: search already passed')
             else:
+                require_time(f'cycle {cycle} search')
                 preserve_unfinished(search)
                 grant_search_budget(state, arm, run_cap)
                 write(search_marker, search_inputs)
@@ -410,6 +421,11 @@ def run(arm, profile):
                 previous_search = current_search
             harness, previous = selected, checkpoint
             status(f'cycle {cycle}: completed; accepted {accepted}')
+            if not search_reused:
+                persist_phase()
+            if str(cycle) == os.environ.get('LADDER_PAUSE_AFTER_CYCLE'):
+                status(f'paused after completed cycle {cycle}')
+                return
         # Evaluation uses the shared training launcher. Release resident search
         # processes first so its ordinary idle-GPU check remains applicable.
         if engine:
@@ -423,6 +439,7 @@ def run(arm, profile):
         if phase_ok(final):
             verify_inputs(final_marker, final_inputs)
         else:
+            require_time('final evaluation')
             preserve_unfinished(final)
             write(final_marker, final_inputs)
             status('final held-out test')

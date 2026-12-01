@@ -2,13 +2,17 @@
 # Check that a run can start, without starting one. Run on the GPU node (the
 # Slurm scripts call it first) so the GPU and network checks are real.
 #
-#   bash setup/preflight.sh ARM [PROFILE]
+#   bash setup/preflight.sh ARM [PROFILE] [--inference-only]
 #
 # Prints PASS/FAIL per check and exits 1 if anything failed.
 set -uo pipefail
 
 ARM="${1:-whale_deepseek}"
 PROFILE="${2:-${PROFILE:-smoke}}"
+case "${3:-}" in
+  ''|--inference-only) ;;
+  *) echo "Usage: bash $0 ARM [PROFILE] [--inference-only]" >&2; exit 2 ;;
+esac
 LADDER_HOME="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 set -a
 source "$LADDER_HOME/ladder/config.env" || exit 1
@@ -37,15 +41,6 @@ check "host compiler supports CUDA kernel C++ requirements" bash -c 'printf "#in
 check "vllm >= 0.17" python -c 'import vllm; from packaging.version import Version as V; assert V(vllm.__version__) >= V("0.17"), vllm.__version__; print(vllm.__version__)'
 check "vLLM CLI startup" vllm --version
 check "transformers >= 5" python -c 'import transformers; assert int(transformers.__version__.split(".")[0]) >= 5, transformers.__version__; print(transformers.__version__)'
-check "verl trainer imports" python -c 'import verl.trainer.main_textarena_disagg_rsft'
-check "chess agent-loop imports" python -c 'import verl.experimental.agent_loop.chess_puzzle_agent_loop'
-check "disaggregated FSDP worker imports" python -c 'import verl.workers.disagg_fsdp_workers'
-check "training padding forward/backward" python "$LADDER_HOME/setup/check_padding_backend.py"
-check "compiled causal-conv1d forward/backward" python "$LADDER_HOME/setup/check_causal_conv1d.py"
-check "vLLM rollout integration imports" python -c 'import verl.workers.rollout.vllm_rollout.vllm_async_server'
-check "streamed tied-weight validation" python "$LADDER_HOME/setup/check_streamed_weights.py"
-check "NCCL checkpoint backend available" python "$LADDER_HOME/setup/check_checkpoint_backend.py"
-check "Hydra trainer config composes" python -c 'from hydra import compose, initialize_config_module; ctx = initialize_config_module(config_module="verl.trainer.config", version_base=None); ctx.__enter__(); config = compose(config_name="ppo_trainer"); assert "data" in config; ctx.__exit__(None, None, None)'
 check "chess runner imports (shim)" python -c 'import autoharness_chess_puzzle.runner'
 check "litellm installed" python -c 'import litellm'
 check "claude CLI" "$VENV/bin/claude" --version
@@ -62,6 +57,21 @@ data_fp() {
 }
 check "chess data fingerprint" data_fp
 check "solver weights @ ${SOLVER_MODEL_REVISION:0:7}" python -c "from huggingface_hub import snapshot_download as s; print(s('$SOLVER_MODEL', revision='$SOLVER_MODEL_REVISION', local_files_only=True))"
+if [[ "${3:-}" == --inference-only ]]; then
+  check "harness proposer and evaluator import" python -c 'from meta_harness.meta_harness_chess_puzzle import run_sweep, propose_claude_with_retries'
+  if (( fails > 0 )); then echo "$fails inference check(s) failed"; exit 1; fi
+  echo "all inference checks passed"
+  exit 0
+fi
+check "verl trainer imports" python -c 'import verl.trainer.main_textarena_disagg_rsft'
+check "chess agent-loop imports" python -c 'import verl.experimental.agent_loop.chess_puzzle_agent_loop'
+check "disaggregated FSDP worker imports" python -c 'import verl.workers.disagg_fsdp_workers'
+check "training padding forward/backward" python "$LADDER_HOME/setup/check_padding_backend.py"
+check "compiled causal-conv1d forward/backward" python "$LADDER_HOME/setup/check_causal_conv1d.py"
+check "vLLM rollout integration imports" python -c 'import verl.workers.rollout.vllm_rollout.vllm_async_server'
+check "streamed tied-weight validation" python "$LADDER_HOME/setup/check_streamed_weights.py"
+check "NCCL checkpoint backend available" python "$LADDER_HOME/setup/check_checkpoint_backend.py"
+check "Hydra trainer config composes" python -c 'from hydra import compose, initialize_config_module; ctx = initialize_config_module(config_module="verl.trainer.config", version_base=None); ctx.__enter__(); config = compose(config_name="ppo_trainer"); assert "data" in config; ctx.__exit__(None, None, None)'
 check "weight-transfer buffer fits model tensors" python "$LADDER_HOME/setup/check_transfer_buffer.py" \
   "$HF_HOME/hub/models--${SOLVER_MODEL//\//--}/snapshots/$SOLVER_MODEL_REVISION" "${ROLLOUT_UPDATE_WEIGHTS_BUCKET_MB:-3072}"
 if [[ "${LADDER_PERSISTENT_SEARCH:-0}" == 1 ]]; then

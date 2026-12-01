@@ -64,7 +64,7 @@ export ENFORCE_EAGER=false GPU_MEM_UTIL="${HYBRID_GPU_MEM_UTIL:-0.75}" AGENT_NUM
 export TRAINER_LOGGER='[console,file]' TRAINER_LOGGER_IF_NO_WANDB='[console,file]'
 export VERL_FILE_LOGGER_PATH="$test_dir/training-metrics.jsonl"
 mkdir -p "$test_dir"
-if [[ -f "$test_dir/passed.json" ]]; then
+if PYTHONPATH="$LADDER_HOME/tools" python -c 'import sys; from run_state import phase_passed; sys.exit(not phase_passed(sys.argv[1]))' "$test_dir"; then
   echo 'Hybrid test already passed; preserving results.'
   exit 0
 fi
@@ -137,9 +137,10 @@ timeout --signal=TERM --kill-after=60s "${HYBRID_TIMEOUT_S:-5400}s" bash "$launc
 export HYBRID_VALIDATION_START_STEP="$start_step"
 export HYBRID_EXPECT_ROLLOUTS=$((TRAIN_BATCH_SIZE * ROLLOUT_N))
 export HYBRID_EXPECT_VAL=$((validation_puzzles * VAL_ROLLOUT_N))
-python - "$VERL_FILE_LOGGER_PATH" "$OUTPUT_ROOT/$RUN_NAME" "$test_dir/passed.json" "$mode" "$training_steps" <<'PY'
+PYTHONPATH="$LADDER_HOME/tools:$PYTHONPATH" python - "$VERL_FILE_LOGGER_PATH" "$OUTPUT_ROOT/$RUN_NAME" "$test_dir/passed.json" "$mode" "$training_steps" <<'PY'
 import json,sys
 from pathlib import Path
+from run_state import write_json
 rows=[json.loads(x) for x in Path(sys.argv[1]).read_text().splitlines() if x.strip()]
 steps={r['step']:r['data'] for r in rows}
 if sys.argv[4]=='eval':
@@ -149,10 +150,10 @@ if sys.argv[4]=='eval':
     expected=int(os.environ.get('HYBRID_EXPECT_VAL','2048'))
     assert len(samples)==expected, (len(samples), expected)
     assert any(k.startswith('val-core/') for m in steps.values() for k in m), 'No evaluation metrics'
-    Path(sys.argv[3]).write_text(json.dumps({'passed':True,'mode':'eval','validation_rollouts':expected,
+    write_json(sys.argv[3], {'passed':True,'mode':'eval','validation_rollouts':expected,
         'output_characters':sum(len(x.get('output') or '') for x in samples),
         'assistant_tokens':sum(v for x in samples if isinstance((v:=x.get('assistant_generated_tokens_tokenized')),(int,float))),
-        'metrics':steps},indent=2)+'\n')
+        'metrics':steps})
     sys.exit(0)
 training_steps=int(sys.argv[5])
 import os
@@ -168,7 +169,7 @@ for step in range(start_step+1,target_step+1):
     assert len((Path(sys.argv[2])/'rollouts'/f'{step}.jsonl').read_text().splitlines())==int(os.environ.get('HYBRID_EXPECT_ROLLOUTS','2048'))
 assert len((Path(sys.argv[2])/'val_rollouts'/f'{target_step}.jsonl').read_text().splitlines())==int(os.environ.get('HYBRID_EXPECT_VAL','32'))
 assert any(k.startswith('val-core/') for k in steps[target_step]), 'No post-update validation'
-Path(sys.argv[3]).write_text(json.dumps({'passed':True,'steps':training_steps,'start_step':start_step,'target_step':target_step,'rollouts_per_step':int(os.environ.get('HYBRID_EXPECT_ROLLOUTS','2048')),'metrics':steps},indent=2)+'\n')
+write_json(sys.argv[3], {'passed':True,'steps':training_steps,'start_step':start_step,'target_step':target_step,'rollouts_per_step':int(os.environ.get('HYBRID_EXPECT_ROLLOUTS','2048')),'metrics':steps})
 PY
 if [[ "$mode" == eval ]]; then
   echo "HYBRID EVALUATION PASSED: $validation_puzzles puzzles x $VAL_ROLLOUT_N attempts"

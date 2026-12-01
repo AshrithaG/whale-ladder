@@ -112,8 +112,9 @@ elif [[ -n "${CHESS_DATA_FROM:-}" ]]; then
   mkdir -p "$data"
   cp "$CHESS_DATA_FROM"/lichess_puzzles_{train_16384,mh_val_256,test_256}.parquet "$data"/
 else
-  say "preparing chess data from Lichess/chess-puzzles (the Hub dataset is not pinned; date recorded)"
-  ( cd "$WHALE_DIR/domains/chess_puzzles" && python scripts/prepare_chess_puzzle_data.py )
+  dataset="Lichess/chess-puzzles${CHESS_SOURCE_REVISION:+@$CHESS_SOURCE_REVISION}"
+  say "preparing chess data from $dataset"
+  ( cd "$WHALE_DIR/domains/chess_puzzles" && python scripts/prepare_chess_puzzle_data.py --dataset-name "$dataset" )
   date -u +%FT%TZ > "$data/PREPARED_AT"
 fi
 python "$LADDER_HOME/tools/data_fingerprint.py" "$data" | tee "$data/SHA256SUMS"
