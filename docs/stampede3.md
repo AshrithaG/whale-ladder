@@ -16,20 +16,34 @@ git switch yubo/stampede3-whale-self
 git pull --ff-only
 ```
 
-Install the transfer client once. The TACC `python` module provides Conda. The client uses its own environment under `$WORK`. If authentication is needed, open the printed URL on your laptop and select the Modal workspace holding Yubo’s run (`yuboc`, environment `main`).
+Install the transfer client under `$WORK`. Modal 1.6.3 supports Python 3.10–3.15. The commands use the available Python when it supports virtual environments, or install Miniforge in the scratch directory shared with the CPU preparation step. For first-time authentication, open the printed URL on your laptop and select the Modal workspace holding Yubo’s run (`yuboc`, environment `main`).
 
 ```bash
-module load python
+(
+set -e
+cd "$WORK/krill/whale-ladder"
+test -f tools/stage_modal_comparison.py
 client="$WORK/krill/modal-client"
 if [[ ! -x "$client/bin/python" ]]; then
-  CONDA_PKGS_DIRS="$SCRATCH/krill/cache/conda-pkgs" conda create -y -p "$client" --override-channels -c conda-forge python=3.11 pip
+  py=python3
+  if ! "$py" -c 'import ensurepip, ssl, sys, venv; sys.exit(not ((3, 10) <= sys.version_info[:2] < (3, 16)))' 2>/dev/null; then
+    base="$SCRATCH/krill/whale-self-s42/miniforge"
+    if [[ ! -x "$base/bin/python" ]]; then
+      mkdir -p "$(dirname "$base")"
+      curl -fL --retry 3 -o "$base.sh" https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Linux-x86_64.sh
+      bash "$base.sh" -b -p "$base"
+    fi
+    py="$base/bin/python"
+  fi
+  "$py" -m venv "$client"
 fi
 "$client/bin/python" -m pip install --no-cache-dir 'modal==1.6.3'
 "$client/bin/modal" token info || "$client/bin/modal" token new
 "$client/bin/python" tools/stage_modal_comparison.py
+)
 ```
 
-Wait for `Comparison inputs ready`. The client downloads about 10.48 GB directly from the Modal results Volume to Stampede3 scratch. It preserves the full model directory, rewrites the cycle-1 feedback path for TACC, and verifies the model layout, receipts and harness hashes before publishing the run directory. Repeat the same staging command after an interrupted transfer. Completed files are reused; the active file starts again. To recheck the inputs offline, run `"$client/bin/python" tools/stage_modal_comparison.py --check`.
+Wait for `Comparison inputs ready`. The client downloads about 10.48 GB directly from the Modal results Volume to Stampede3 scratch. It preserves the full model directory, rewrites the cycle-1 feedback path for TACC, and verifies the model layout, receipts and harness hashes before publishing the run directory. Repeat the same staging command after an interrupted transfer. Completed files are reused; the active file starts again. To recheck the inputs offline, run `"$WORK/krill/modal-client/bin/python" tools/stage_modal_comparison.py --check` from the checkout.
 
 **Optional CPU preparation.** With time before the H100 start, use a CPU allocation for package installation, base weights and the matched puzzle splits. After the transfer succeeds, this command submits a separate CPU job against Yubo’s allocation. It is optional and uses TACC SUs.
 
@@ -57,6 +71,27 @@ After a successful run, open these files in `$WORK/krill/artifacts/whale-self-s4
 | `checkpoint-comparison-summary.csv` | One row each for the base and trained proposer. Reports requested, valid and evaluated counts, incumbent score, mean and best scores of evaluated candidates, and gains in percentage points. |
 | `checkpoint-comparison-slots.csv` | All 12 slots, with status, rejection reason when available, and puzzle counts, scores and gains when measured. |
 | `checkpoint-comparison.json` | Full experiment plan, incumbent result and both sets of candidate outcomes. |
+
+## Confirm the selected harnesses on fresh puzzles
+
+The initial comparison used 240 puzzles to score the candidates and identify the top edit from each proposer. This follow-up fixes those choices before evaluating a second set. The primary comparison is the cycle-10 proposer's session-2 h9 against the cycle-1 incumbent h6. The base proposer's session-2 h7 provides a second point of comparison. Each harness uses the same frozen cycle-10 solver and gets one attempt per puzzle. The holdout excludes puzzle IDs and starting positions from all three original splits.
+
+Use the checkout and scratch environment from the completed comparison. After pushing the updated branch from the Mac, run this in the H100 `idev` shell:
+
+```bash
+cd "$WORK/krill/whale-ladder" &&
+git pull --ff-only &&
+bash ladder/run_stampede3_self.sh confirm
+```
+
+The launcher checks the existing environment, prepares 256 puzzles from the pinned Lichess release, and grades the three saved harnesses. The first preparation requires access to Hugging Face. The puzzle manifest and scores are under `$SCRATCH/krill/whale-self-s42/runs/holdout-confirmation`. Watch from the login window with `bash ladder/run_stampede3_self.sh status --watch`. Repeat `confirm` after an interruption to reuse completed work.
+
+The launcher publishes the team handoff to `$WORK/krill/artifacts/whale-self-s42/holdout-confirmation`. Open its README and CSVs to see scores and paired changes on the same puzzles. From the Mac, download the folder with:
+
+```bash
+scp -r ychen141@stampede3.tacc.utexas.edu:/work2/12065/ychen141/stampede3/krill/artifacts/whale-self-s42/holdout-confirmation \
+  "$HOME/Desktop/11768Project/Checkpoint_Comparison_Results/"
+```
 
 ## Start a fresh training run on the login node
 

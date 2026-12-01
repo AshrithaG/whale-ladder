@@ -93,6 +93,9 @@ def snapshot(state, control, comparison):
     extra = read_text(comparison / "status")
     if extra:
         lines.append(f"Checkpoint comparison: {extra}")
+    confirmation_status = read_text(comparison.with_name("holdout-confirmation") / "status")
+    if confirmation_status:
+        lines.append(f"Holdout confirmation: {confirmation_status}")
     return "\n".join(lines)
 
 

@@ -20,14 +20,14 @@ SKIP_TEST_ROWS = 16  # Intermediate training validation uses the first 16 rows.
 def require_time(stage):
     deadline = os.environ.get("LADDER_PHASE_DEADLINE_UNIX")
     if deadline and time.time() >= int(deadline):
-        raise RuntimeError(f"Allocation reserve reached before {stage}; resume with compare")
+        raise RuntimeError(f"Allocation reserve reached before {stage}; rerun the same command on the next allocation")
 
 
-def status(out, message):
+def status(out, message, label="checkpoint comparison"):
     temporary = out / ".status"
     temporary.write_text(message + "\n")
     temporary.replace(out / "status")
-    print(f"[checkpoint comparison] {message}", flush=True)
+    print(f"[{label}] {message}", flush=True)
 
 
 def comparison_inputs(state, domain):
@@ -117,10 +117,15 @@ def scoring_config(home, domain, out, plan):
     if table.num_rows != plan["grading_puzzles"]:
         raise ValueError(f"Expected {plan['grading_puzzles']} grading puzzles, got {table.num_rows}")
     pq.write_table(table, data)
+    write_grading_config(home, domain, out, plan["fixed_solver_and_trained_proposer"], data, table.num_rows)
+
+
+def write_grading_config(home, domain, out, checkpoint, data, count):
+    grader = out / "grader"
+    grader.mkdir(exist_ok=True)
     config = grader / "config.json"
     os.environ.update(PROPOSER_BACKEND="none", SWITCH_OUT=str(grader), SWITCH_CONFIG=str(config),
-                      SWITCH_CHECKPOINT=plan["fixed_solver_and_trained_proposer"],
-                      LADDER_MH_LIMIT=str(plan["grading_puzzles"]))
+                      SWITCH_CHECKPOINT=str(checkpoint), LADDER_MH_LIMIT=str(count))
     command([sys.executable, str(home / "tools/make_mh_config.py"),
              str(domain / "meta_harness/config-chess-puzzle.json"), str(config)])
     value = read_json(config)

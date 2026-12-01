@@ -7,8 +7,8 @@ run_name="whale_self-$profile-s42"
 mode="${1:-run}"
 shift || true
 case "$mode" in
-  prepare|run|all|compare|status|export) ;;
-  *) echo "Usage: bash $0 {prepare|run|all|compare|status|export}" >&2; exit 2 ;;
+  prepare|run|all|compare|confirm|status|export) ;;
+  *) echo "Usage: bash $0 {prepare|run|all|compare|confirm|status|export}" >&2; exit 2 ;;
 esac
 
 export LADDER_ROOT="${LADDER_ROOT:-${SCRATCH:?Stampede3 SCRATCH is not set}/krill/whale-self-s42}"
@@ -22,6 +22,7 @@ artifacts="${KRILL_ARTIFACTS:-${WORK:?Stampede3 WORK is not set}/krill/artifacts
 state="$LADDER_ROOT/runs/cycles/$run_name"
 control="$LADDER_ROOT/stampede3"
 comparison="$LADDER_ROOT/runs/checkpoint-comparison"
+confirmation="$LADDER_ROOT/runs/holdout-confirmation"
 export CHESS_DATA_FINGERPRINT=91c2fe70efad772c
 
 readout() {
@@ -30,6 +31,10 @@ readout() {
   "$python" "$repo/tools/stampede3_report.py" "$1" --state "$state" --control "$control" \
     --comparison "$comparison" --artifacts "$artifacts" "${@:2}"
 }
+export_confirmation() {
+  "$LADDER_ROOT/venv/bin/python" "$repo/tools/checkpoint_confirmation_report.py" \
+    "$confirmation" "$artifacts/holdout-confirmation"
+}
 if [[ "$mode" == status || "$mode" == export ]]; then
   if [[ "$mode" == export ]]; then
     mkdir -p "$control"
@@ -37,6 +42,7 @@ if [[ "$mode" == status || "$mode" == export ]]; then
     flock -n 9 || { echo "The active launcher will export the results; try again after it stops." >&2; exit 1; }
   fi
   readout "$mode" "$@"
+  if [[ "$mode" == export && -f "$confirmation/passed.json" ]]; then export_confirmation; fi
   exit
 fi
 [[ $# == 0 ]] || { echo "Unexpected arguments for $mode" >&2; exit 2; }
@@ -170,6 +176,34 @@ if [[ -n "$end" ]] && end_epoch="$(date -d "$end" +%s 2>/dev/null)"; then
 else
   echo "Slurm did not provide a usable end time for job $SLURM_JOB_ID." >&2
   exit 2
+fi
+
+if [[ "$mode" == confirm ]]; then
+  if [[ ! -s "$comparison/passed.json" || ! -s "$comparison/results.json" || ! -x "$LADDER_ROOT/venv/bin/python" ]]; then
+    echo "Holdout confirmation requires the completed checkpoint comparison and its installed environment in $LADDER_ROOT." >&2
+    exit 1
+  fi
+  if [[ ! -f "$confirmation/passed.json" ]]; then
+    if (( $(date +%s) >= LADDER_PHASE_DEADLINE_UNIX )); then
+      echo "Allocation is in its last 30 minutes. Run confirm on the next allocation." >&2
+      exit 1
+    fi
+    stage "checking the existing inference environment for holdout confirmation"
+    bash setup/preflight.sh whale_self "$profile" --inference-only
+    (
+      export ARM=whale_self PROFILE="$profile"
+      source ladder/arm_env.sh
+      stage "preparing the 256 confirmation puzzles"
+      # Only the public puzzle reader needs Hub access. Keep solver loading offline.
+      HF_HUB_OFFLINE=0 TRANSFORMERS_OFFLINE=0 python "$repo/tools/checkpoint_holdout_data.py" "$DOMAIN_DIR" "$confirmation"
+      stage "scoring the three fixed harnesses on the confirmation puzzles"
+      python "$repo/tools/checkpoint_confirmation.py" "$state" "$comparison" "$confirmation"
+    )
+  fi
+  stage "exporting holdout confirmation"
+  export_confirmation
+  stage "holdout confirmation complete"
+  exit 0
 fi
 
 if [[ "$mode" == compare ]]; then
